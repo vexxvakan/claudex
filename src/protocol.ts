@@ -144,7 +144,6 @@ export interface ResponsesRequest {
 	readonly store: false
 	readonly stream: true
 	readonly include: readonly string[]
-	readonly max_output_tokens: number
 	readonly temperature?: number
 	readonly top_p?: number
 	readonly stop?: readonly string[]
