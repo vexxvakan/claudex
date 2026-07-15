@@ -1,0 +1,10 @@
+env = false
+
+[install]
+exact = true
+frozenLockfile = true
+
+[test]
+root = "src"
+timeout = 10000
+retry = 0

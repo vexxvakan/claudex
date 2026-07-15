@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Maintain Bun Tooling'
+  short_description: 'Maintain exact Bun dependencies and Just workflows'
+  default_prompt: 'Use $maintain-bun-tooling to update dependencies or repository commands without introducing version drift.'
