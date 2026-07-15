@@ -6,6 +6,8 @@
   local `ANTHROPIC_BASE_URL`.
 - The proxy always requests `stream: true` from the Codex Responses endpoint because
   the current subscription backend rejects non-streaming Responses requests.
+- The subscription backend also rejects the public Responses `max_output_tokens` field;
+  `max_tokens` is validated at the Anthropic boundary but is not emitted upstream.
 - The upstream endpoint is `https://chatgpt.com/backend-api/codex/responses`.
 - Upstream authentication is loaded from `$CODEX_HOME/auth.json`, with a fallback to
   `$HOME/.codex/auth.json`, and uses the `tokens.access_token` and `tokens.account_id`
@@ -14,6 +16,9 @@
 - Anthropic streaming follows the documented `message_start`, content block,
   `message_delta`, and `message_stop` sequence. Tool calls stream as `tool_use` blocks
   with partial JSON deltas.
+- Claude Code compatibility includes system-role history messages, adaptive/disabled
+  thinking, the CLI's `xhigh` effort value, assistant `output_text` history, and
+  `fc_` function-call history IDs required by the subscription endpoint.
 - The local endpoint accepts the bearer value Claude Code sends through
   `ANTHROPIC_AUTH_TOKEN`; `local` is sufficient for loopback use. The proxy rejects
   missing or invalid local auth rather than accidentally exposing the subscription.
