@@ -19,6 +19,7 @@ interface StreamState {
 	activeIndex: number | undefined
 	blockIndex: number
 	hasCompleted: boolean
+	closed: boolean
 }
 
 function emit(
@@ -27,7 +28,27 @@ function emit(
 	value: unknown,
 ): void {
 	const encoder = new TextEncoder()
-	controller.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`))
+	try {
+		controller.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`))
+	} catch {
+		return
+	}
+}
+
+function closeController(
+	state: StreamState,
+	controller: ReadableStreamDefaultController<Uint8Array>,
+): void {
+	if (state.closed) {
+		return
+	}
+	try {
+		controller.close()
+	} catch {
+		return
+	} finally {
+		state.closed = true
+	}
 }
 
 function record(value: unknown): RecordValue | undefined {
@@ -97,7 +118,7 @@ function completed(
 	state: StreamState,
 	controller: ReadableStreamDefaultController<Uint8Array>,
 ): void {
-	if (state.hasCompleted) {
+	if (state.hasCompleted || state.closed) {
 		return
 	}
 	closeBlock(state, controller)
@@ -179,6 +200,7 @@ export function createAnthropicStream(
 		activeIndex: undefined,
 		blockIndex: 0,
 		hasCompleted: false,
+		closed: false,
 		model,
 	}
 	return new ReadableStream<Uint8Array>({
@@ -201,6 +223,9 @@ export function createAnthropicStream(
 				return { ok: true, value: undefined }
 			})
 				.then((result) => {
+					if (state.closed) {
+						return
+					}
 					if (!result.ok) {
 						emit(controller, 'error', {
 							error: { message: result.error.message, type: 'api_error' },
@@ -208,16 +233,22 @@ export function createAnthropicStream(
 						})
 					}
 					finish(state, controller)
-					controller.close()
+					closeController(state, controller)
 				})
 				.catch(() => {
+					if (state.closed) {
+						return
+					}
 					emit(controller, 'error', {
 						error: { message: 'Codex stream failed', type: 'api_error' },
 						type: 'error',
 					})
 					finish(state, controller)
-					controller.close()
+					closeController(state, controller)
 				})
+		},
+		cancel() {
+			state.closed = true
 		},
 	})
 }

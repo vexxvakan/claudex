@@ -53,12 +53,45 @@ describe('Anthropic request translation', () => {
 			{
 				arguments: '{"city":"Paris"}',
 				call_id: 'tool_1',
-				id: 'tool_1',
+				id: 'fc_tool_1',
 				name: 'get_weather',
 				type: 'function_call',
 			},
 			{ content: [{ text: 'Sunny', type: 'input_text' }], role: 'user', type: 'message' },
 		])
+	})
+
+	test('promotes Claude Code system-role messages into Responses instructions', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [
+				{ content: 'System prompt from the message list.', role: 'system' },
+				{ content: 'Hello', role: 'user' },
+			],
+			model: 'gpt-5.6-luna',
+		})
+
+		expect(translated.instructions).toBe('System prompt from the message list.')
+		expect(translated.input).toEqual([
+			{ content: [{ text: 'Hello', type: 'input_text' }], role: 'user', type: 'message' },
+		])
+	})
+
+	test('uses Responses output_text for assistant history', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [
+				{ content: 'Previous answer.', role: 'assistant' },
+				{ content: 'Continue.', role: 'user' },
+			],
+			model: 'gpt-5.6-luna',
+		})
+
+		expect(translated.input[0]).toEqual({
+			content: [{ text: 'Previous answer.', type: 'output_text' }],
+			role: 'assistant',
+			type: 'message',
+		})
 	})
 
 	test('maps Anthropic effort names to Responses effort names', () => {
@@ -69,6 +102,33 @@ describe('Anthropic request translation', () => {
 			output_config: { effort: 'max' },
 		}
 		const translated = translate(request)
+		expect(translated.reasoning.effort).toBe('xhigh')
+	})
+
+	test('maps adaptive and disabled thinking modes', () => {
+		const adaptive = translate({
+			max_tokens: 512,
+			messages: [{ content: 'Think adaptively.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			thinking: { type: 'adaptive' },
+		})
+		const disabled = translate({
+			max_tokens: 512,
+			messages: [{ content: 'Do not think.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			thinking: { type: 'disabled' },
+		})
+		expect(adaptive.reasoning.effort).toBe('medium')
+		expect(disabled.reasoning.effort).toBe('none')
+	})
+
+	test('preserves the Claude Code xhigh effort extension', () => {
+		const translated = translate({
+			max_tokens: 512,
+			messages: [{ content: 'Use deep reasoning.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			output_config: { effort: 'xhigh' },
+		})
 		expect(translated.reasoning.effort).toBe('xhigh')
 	})
 

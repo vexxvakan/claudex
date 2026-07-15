@@ -2,7 +2,7 @@ export type JsonPrimitive = boolean | number | string | null
 
 export type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue }
 
-export type AnthropicRole = 'user' | 'assistant'
+export type AnthropicRole = 'user' | 'assistant' | 'system'
 
 export interface AnthropicTextBlock {
 	readonly type: 'text'
@@ -73,8 +73,13 @@ export interface AnthropicRequest {
 	readonly temperature?: number
 	readonly top_p?: number
 	readonly stop_sequences?: readonly string[]
-	readonly thinking?: { readonly type: 'enabled'; readonly budget_tokens: number }
-	readonly output_config?: { readonly effort?: 'low' | 'medium' | 'high' | 'max' }
+	readonly thinking?:
+		| { readonly type: 'adaptive' }
+		| { readonly type: 'disabled' }
+		| { readonly type: 'enabled'; readonly budget_tokens: number }
+	readonly output_config?: {
+		readonly effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+	}
 	readonly metadata?: { readonly user_id?: string }
 	readonly service_tier?: 'auto' | 'standard_only'
 }
@@ -90,12 +95,17 @@ export interface ResponsesInputImage {
 	readonly detail?: 'low' | 'high' | 'auto' | 'original'
 }
 
-export type ResponsesInputContent = ResponsesInputText | ResponsesInputImage
+export interface ResponsesOutputText {
+	readonly type: 'output_text'
+	readonly text: string
+}
+
+export type ResponsesMessageContent = ResponsesInputText | ResponsesInputImage | ResponsesOutputText
 
 export interface ResponsesMessageInput {
 	readonly type: 'message'
 	readonly role: 'user' | 'assistant' | 'developer'
-	readonly content: readonly ResponsesInputContent[]
+	readonly content: readonly ResponsesMessageContent[]
 }
 
 export interface ResponsesFunctionCall {

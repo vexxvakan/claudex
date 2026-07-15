@@ -65,9 +65,16 @@ function reasoningOverride(options: ServerOptions): ServerOptions['reasoningOver
 		: undefined
 }
 
-function upstreamError(response: Response): Response {
+function upstreamError(response: Response): Promise<Response> {
 	const status = response.status >= 500 ? 502 : response.status
-	return errorResponse(`Codex Responses request failed with HTTP ${response.status}`, status)
+	return response.text().then((body) => {
+		const detail = body.trim().slice(0, 500)
+		const suffix = detail.length === 0 ? '' : `: ${detail}`
+		return errorResponse(
+			`Codex Responses request failed with HTTP ${response.status}${suffix}`,
+			status,
+		)
+	})
 }
 
 function handleMessage(

@@ -8,10 +8,9 @@ import type {
 	JsonValue,
 	ResponsesFunctionCall,
 	ResponsesFunctionCallOutput,
-	ResponsesInputContent,
 	ResponsesInputImage,
 	ResponsesInputItem,
-	ResponsesInputText,
+	ResponsesMessageContent,
 	ResponsesMessageInput,
 	ResponsesRequest,
 	ResponsesTool,
@@ -66,15 +65,15 @@ function imageInput(block: {
 	return { image_url: `data:${mediaType};base64,${data}`, type: 'input_image' }
 }
 
-function textInput(text: string): ResponsesInputText {
-	return { text, type: 'input_text' }
+function textInput(text: string, role: 'user' | 'assistant'): ResponsesMessageContent {
+	return role === 'assistant' ? { text, type: 'output_text' } : { text, type: 'input_text' }
 }
 
 function functionCall(block: AnthropicToolUseBlock): ResponsesFunctionCall {
 	return {
 		arguments: encode(block.input),
 		call_id: block.id,
-		id: block.id,
+		id: block.id.startsWith('fc_') ? block.id : `fc_${block.id}`,
 		name: block.name,
 		type: 'function_call',
 	}
@@ -91,22 +90,26 @@ function functionCallOutput(block: AnthropicToolResultBlock): ResponsesFunctionC
 }
 
 function messageInput(
-	role: AnthropicMessage['role'],
-	content: readonly ResponsesInputContent[],
+	role: 'user' | 'assistant',
+	content: readonly ResponsesMessageContent[],
 ): ResponsesMessageInput {
 	return { content, role, type: 'message' }
 }
 
 function messageItems(message: AnthropicMessage): ResponsesInputItem[] {
-	if (typeof message.content === 'string') {
-		return [messageInput(message.role, [textInput(message.content)])]
+	if (message.role === 'system') {
+		return []
 	}
-	const content: ResponsesInputContent[] = []
+	const role = message.role === 'assistant' ? 'assistant' : 'user'
+	if (typeof message.content === 'string') {
+		return [messageInput(role, [textInput(message.content, role)])]
+	}
+	const content: ResponsesMessageContent[] = []
 	const items: ResponsesInputItem[] = []
 	for (const block of message.content) {
 		switch (block.type) {
 			case 'text': {
-				content.push(textInput(block.text))
+				content.push(textInput(block.text, role))
 				break
 			}
 			case 'image': {
@@ -114,7 +117,7 @@ function messageItems(message: AnthropicMessage): ResponsesInputItem[] {
 				break
 			}
 			case 'thinking': {
-				if (message.role === 'assistant') content.push(textInput(block.thinking))
+				if (message.role === 'assistant') content.push(textInput(block.thinking, role))
 				break
 			}
 			case 'tool_use': {
@@ -128,21 +131,26 @@ function messageItems(message: AnthropicMessage): ResponsesInputItem[] {
 		}
 	}
 	if (content.length > 0) {
-		items.unshift(messageInput(message.role, content))
+		items.unshift(messageInput(role, content))
 	}
 	return items
 }
 
 function systemText(request: AnthropicRequest): string {
-	if (request.system === undefined) {
-		return ''
-	}
-	if (typeof request.system === 'string') {
-		return request.system
-	}
 	const parts: string[] = []
-	for (const block of request.system) {
-		parts.push(block.text)
+	if (request.system !== undefined) {
+		if (typeof request.system === 'string') {
+			parts.push(request.system)
+		} else {
+			for (const block of request.system) {
+				parts.push(block.text)
+			}
+		}
+	}
+	for (const message of request.messages) {
+		if (message.role === 'system') {
+			parts.push(contentText(message.content))
+		}
 	}
 	return parts.join('\n\n')
 }
@@ -162,6 +170,12 @@ function reasoningEffort(
 		return request.output_config.effort === 'max' ? 'xhigh' : request.output_config.effort
 	}
 	if (request.thinking !== undefined) {
+		if (request.thinking.type === 'disabled') {
+			return 'none'
+		}
+		if (request.thinking.type === 'adaptive') {
+			return 'medium'
+		}
 		if (request.thinking.budget_tokens <= 2048) {
 			return 'low'
 		}

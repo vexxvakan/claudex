@@ -193,8 +193,8 @@ function parseMessage(value: unknown, index: number): Result<AnthropicMessage> {
 		return fail(`${path} must be an object`, 400)
 	}
 	const role = readString(value, 'role')
-	if (role !== 'user' && role !== 'assistant') {
-		return fail(`${path}.role must be user or assistant`, 400)
+	if (role !== 'user' && role !== 'assistant' && role !== 'system') {
+		return fail(`${path}.role must be user, assistant, or system`, 400)
 	}
 	const { content } = value
 	if (typeof content === 'string') {
@@ -289,8 +289,18 @@ function parseThinking(value: unknown): Result<AnthropicRequest['thinking']> {
 	if (value === undefined) {
 		return ok(undefined)
 	}
-	if (!isRecord(value) || readString(value, 'type') !== 'enabled') {
-		return fail('thinking.type must be enabled', 400)
+	if (!isRecord(value)) {
+		return fail('thinking must be an object', 400)
+	}
+	const type = readString(value, 'type')
+	if (type === 'adaptive') {
+		return ok({ type: 'adaptive' })
+	}
+	if (type === 'disabled') {
+		return ok({ type: 'disabled' })
+	}
+	if (type !== 'enabled') {
+		return fail('thinking.type must be adaptive, disabled, or enabled', 400)
 	}
 	const budget = readNumber(value, 'budget_tokens')
 	return budget === undefined || budget < 1
@@ -309,8 +319,14 @@ function parseOutputConfig(value: unknown): Result<AnthropicRequest['output_conf
 	if (effort === undefined) {
 		return ok({})
 	}
-	if (effort !== 'low' && effort !== 'medium' && effort !== 'high' && effort !== 'max') {
-		return fail('output_config.effort must be low, medium, high, or max', 400)
+	if (
+		effort !== 'low' &&
+		effort !== 'medium' &&
+		effort !== 'high' &&
+		effort !== 'xhigh' &&
+		effort !== 'max'
+	) {
+		return fail('output_config.effort must be low, medium, high, xhigh, or max', 400)
 	}
 	return ok({ effort })
 }
