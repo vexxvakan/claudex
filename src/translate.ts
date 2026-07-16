@@ -17,10 +17,6 @@ function unsupported(path: string, capability: string): Result<never> {
 	return fail(`${path}: ${capability} is unsupported by Codex`, 400)
 }
 
-function hasCacheControl(value: { readonly cache_control?: unknown }): boolean {
-	return value.cache_control !== undefined && value.cache_control !== null
-}
-
 function encodeReasoning(item: OpenAI.Responses.ResponseReasoningItem): string {
 	return `${SIGNATURE_PREFIX}${Buffer.from(JSON.stringify(item)).toString('base64url')}`
 }
@@ -72,13 +68,7 @@ function promptCacheKey(
 		.digest('hex')}`
 }
 
-function imageInput(
-	block: Anthropic.ImageBlockParam,
-	path: string,
-): Result<OpenAI.Responses.ResponseInputImage> {
-	if (hasCacheControl(block)) {
-		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
-	}
+function imageInput(block: Anthropic.ImageBlockParam): Result<OpenAI.Responses.ResponseInputImage> {
 	return ok({
 		detail: 'auto',
 		image_url:
@@ -95,9 +85,6 @@ function documentInput(
 ): Result<OpenAI.Responses.ResponseInputFile> {
 	if (typeof block.source !== 'object' || block.source === null || !('type' in block.source)) {
 		return fail(`${path}.source: must be an Anthropic document source`, 400)
-	}
-	if (hasCacheControl(block)) {
-		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
 	}
 	if (block.citations?.enabled === true) {
 		return unsupported(`${path}.citations`, 'input document citation configuration')
@@ -131,9 +118,6 @@ function toolResultOutput(
 	block: Anthropic.ToolResultBlockParam,
 	path: string,
 ): Result<OpenAI.Responses.ResponseInputItem.FunctionCallOutput> {
-	if (hasCacheControl(block)) {
-		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
-	}
 	if (block.is_error === true) {
 		return unsupported(`${path}.is_error`, 'typed tool errors')
 	}
@@ -149,16 +133,13 @@ function toolResultOutput(
 		const itemPath = `${path}.content[${index}]`
 		switch (item.type) {
 			case 'text':
-				if (hasCacheControl(item)) {
-					return unsupported(`${itemPath}.cache_control`, 'prompt cache breakpoints')
-				}
 				if (item.citations !== undefined && item.citations !== null) {
 					return unsupported(`${itemPath}.citations`, 'input text citations')
 				}
 				output.push(inputText(item.text))
 				break
 			case 'image': {
-				const image = imageInput(item, itemPath)
+				const image = imageInput(item)
 				if (!image.ok) return image
 				output.push(image.value)
 				break
@@ -217,9 +198,6 @@ function messageItems(
 		const blockPath = `${path}.content[${index}]`
 		switch (block.type) {
 			case 'text':
-				if (hasCacheControl(block)) {
-					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
-				}
 				if (block.citations !== undefined && block.citations !== null) {
 					return unsupported(`${blockPath}.citations`, 'input text citations')
 				}
@@ -230,7 +208,7 @@ function messageItems(
 				if (message.role === 'assistant') {
 					return unsupported(`${blockPath}.type`, 'assistant image history')
 				}
-				const image = imageInput(block, blockPath)
+				const image = imageInput(block)
 				if (!image.ok) return image
 				input.push(image.value)
 				break
@@ -256,9 +234,6 @@ function messageItems(
 			}
 			case 'tool_use':
 				flush()
-				if (hasCacheControl(block)) {
-					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
-				}
 				items.push({
 					arguments: JSON.stringify(block.input),
 					call_id: block.id,
@@ -276,9 +251,6 @@ function messageItems(
 			}
 			case 'mid_conv_system':
 				flush()
-				if (hasCacheControl(block)) {
-					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
-				}
 				items.push({
 					content: block.content.map((part) => inputText(part.text)),
 					role: 'developer',
@@ -354,9 +326,6 @@ function caller(
 
 function responseTool(tool: Anthropic.ToolUnion, index: number): Result<OpenAI.Responses.Tool> {
 	const path = `tools[${index}]`
-	if (hasCacheControl(tool)) {
-		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
-	}
 	switch (tool.type) {
 		case undefined:
 		case null:
