@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { parseAnthropicRequest } from './anthropic.ts'
-import { toResponsesRequest } from './translate.ts'
+import { encodeReasoning, toResponsesRequest } from './translate.ts'
 
 function translate(value: unknown) {
 	const request = parseAnthropicRequest(value)
@@ -28,7 +28,7 @@ describe('Anthropic request translation', () => {
 					role: 'user',
 				},
 			],
-			model: 'claude-sonnet-4-5',
+			model: 'gpt-5.6-luna',
 			system: 'You are concise.',
 			tool_choice: { type: 'any' },
 			tools: [
@@ -43,7 +43,7 @@ describe('Anthropic request translation', () => {
 		expect(translated.model).toBe('gpt-5.6-luna')
 		expect(translated.instructions).toBe('You are concise.')
 		expect(translated.tool_choice).toBe('required')
-		expect(translated.tools?.[0]?.name).toBe('get_weather')
+		expect(translated.tools?.[0]).toMatchObject({ name: 'get_weather', type: 'function' })
 		expect(translated.input).toEqual([
 			{
 				content: [{ text: 'Call the weather tool.', type: 'input_text' }],
@@ -88,8 +88,10 @@ describe('Anthropic request translation', () => {
 		})
 
 		expect(translated.input[0]).toEqual({
-			content: [{ text: 'Previous answer.', type: 'output_text' }],
+			content: [{ annotations: [], text: 'Previous answer.', type: 'output_text' }],
+			id: expect.any(String),
 			role: 'assistant',
+			status: 'completed',
 			type: 'message',
 		})
 	})
@@ -132,6 +134,26 @@ describe('Anthropic request translation', () => {
 		expect(translated.reasoning.effort).toBe('xhigh')
 	})
 
+	test('maps gateway picker aliases to Codex model ids', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [{ content: 'Use the selected picker model.', role: 'user' }],
+			model: 'anthropic-gpt-5.6-sol',
+		})
+
+		expect(translated.model).toBe('gpt-5.6-sol')
+	})
+
+	test('strips Claude Code long-context suffixes before upstream requests', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [{ content: 'Use the long context model.', role: 'user' }],
+			model: 'anthropic-gpt-5.6-luna-1m[1m]',
+		})
+
+		expect(translated.model).toBe('gpt-5.6-luna')
+	})
+
 	test('accepts common image input and rejects unsupported content blocks', () => {
 		const translated = translate({
 			max_tokens: 128,
@@ -149,17 +171,177 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 		})
 		expect(translated.input[0]).toEqual({
-			content: [{ image_url: 'https://example.test/image.png', type: 'input_image' }],
+			content: [
+				{ detail: 'auto', image_url: 'https://example.test/image.png', type: 'input_image' },
+			],
 			role: 'user',
 			type: 'message',
 		})
 
-		const invalid = parseAnthropicRequest({
+		const parsed = parseAnthropicRequest({
 			max_tokens: 128,
 			messages: [{ content: [{ type: 'document' }], role: 'user' }],
 			model: 'gpt-5.6-luna',
 		})
+		expect(parsed.ok).toBe(true)
+		if (!parsed.ok) return
+		const invalid = toResponsesRequest(parsed.value)
 		expect(invalid.ok).toBe(false)
-		if (!invalid.ok) expect(invalid.error.status).toBe(400)
+		if (!invalid.ok) expect(invalid.error.message).toContain('messages[0].content[0]')
+	})
+
+	test('maps documents and structured output through SDK file and text formats', () => {
+		const translated = translate({
+			max_tokens: 256,
+			messages: [
+				{
+					content: [
+						{
+							source: { data: 'SGVsbG8=', media_type: 'text/plain', type: 'text' },
+							title: 'notes',
+							type: 'document',
+						},
+					],
+					role: 'user',
+				},
+			],
+			model: 'gpt-5.6-luna',
+			output_config: {
+				format: {
+					schema: {
+						additionalProperties: false,
+						properties: { answer: { type: 'string' } },
+						required: ['answer'],
+						type: 'object',
+					},
+					type: 'json_schema',
+				},
+			},
+		})
+
+		expect(translated.input[0]).toEqual({
+			content: [
+				{
+					file_data: 'data:text/plain;base64,U0dWc2JHOD0=',
+					filename: 'notes.txt',
+					type: 'input_file',
+				},
+			],
+			role: 'user',
+			type: 'message',
+		})
+		expect(translated.text?.format).toMatchObject({
+			name: 'anthropic_output',
+			strict: true,
+			type: 'json_schema',
+		})
+	})
+
+	test('maps web search, server tool search, deferred functions, and tool choice controls', () => {
+		const translated = translate({
+			max_tokens: 256,
+			messages: [{ content: 'Research this.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			tool_choice: { disable_parallel_tool_use: true, type: 'auto' },
+			tools: [
+				{
+					allowed_domains: ['example.test'],
+					name: 'web_search',
+					type: 'web_search_20260318',
+					user_location: { country: 'US', type: 'approximate' },
+				},
+				{
+					name: 'tool_search_tool_bm25',
+					type: 'tool_search_tool_bm25_20251119',
+				},
+				{
+					defer_loading: true,
+					input_schema: { properties: {}, type: 'object' },
+					name: 'deferred_tool',
+					strict: true,
+				},
+			],
+		})
+
+		expect(translated.parallel_tool_calls).toBe(false)
+		expect(translated.tools).toEqual([
+			{
+				filters: { allowed_domains: ['example.test'] },
+				type: 'web_search',
+				user_location: { country: 'US', type: 'approximate' },
+			},
+			{ execution: 'server', type: 'tool_search' },
+			{
+				defer_loading: true,
+				name: 'deferred_tool',
+				parameters: { properties: {}, type: 'object' },
+				strict: true,
+				type: 'function',
+			},
+		])
+	})
+
+	test('round-trips opaque reasoning signatures into Responses history items', () => {
+		const reasoning = {
+			encrypted_content: 'opaque-upstream-lineage',
+			id: 'rs_1',
+			status: 'completed' as const,
+			summary: [{ text: 'Checked it.', type: 'summary_text' as const }],
+			type: 'reasoning' as const,
+		}
+		const translated = translate({
+			max_tokens: 128,
+			messages: [
+				{
+					content: [
+						{
+							signature: encodeReasoning(reasoning),
+							thinking: 'Checked it.',
+							type: 'thinking',
+						},
+						{ text: 'The answer is 42.', type: 'text' },
+					],
+					role: 'assistant',
+				},
+				{ content: 'Continue.', role: 'user' },
+			],
+			model: 'gpt-5.6-luna',
+		})
+
+		expect(translated.input[0]).toEqual(reasoning)
+		expect(translated.input[1]).toMatchObject({ role: 'assistant', type: 'message' })
+	})
+
+	test('returns stable path-aware capability errors for unsupported semantics', () => {
+		for (const [field, value] of [
+			['temperature', 0.2],
+			['top_p', 0.9],
+			['top_k', 10],
+			['stop_sequences', ['STOP']],
+			['inference_geo', 'us'],
+		] as const) {
+			const parsed = parseAnthropicRequest({
+				[field]: value,
+				max_tokens: 128,
+				messages: [{ content: 'Hello', role: 'user' }],
+				model: 'gpt-5.6-luna',
+			})
+			expect(parsed.ok).toBe(true)
+			if (!parsed.ok) continue
+			const translated = toResponsesRequest(parsed.value)
+			expect(translated.ok).toBe(false)
+			if (!translated.ok) expect(translated.error.message.startsWith(field)).toBe(true)
+		}
+
+		const parsed = parseAnthropicRequest({
+			max_tokens: 128,
+			messages: [{ content: 'Hello', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			tools: [{ name: 'bash', type: 'bash_20250124' }],
+		})
+		if (!parsed.ok) throw new Error(parsed.error.message)
+		const translated = toResponsesRequest(parsed.value)
+		expect(translated.ok).toBe(false)
+		if (!translated.ok) expect(translated.error.message).toStartWith('tools[0].type:')
 	})
 })

@@ -1,9 +1,10 @@
 import { chmod, rename, unlink } from 'node:fs/promises'
+import OpenAI from 'openai'
 
 import { type Result, fail, ok } from './result.ts'
 import type { ResponsesRequest } from './protocol.ts'
 
-const DEFAULT_CODEX_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses'
+const DEFAULT_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 const DEFAULT_REFRESH_ENDPOINT = 'https://auth.openai.com/oauth/token'
 const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 
@@ -181,14 +182,13 @@ function persistAuth(path: string, value: AuthFile): Promise<Result<void>> {
 		)
 }
 
-function endpoint(): string {
+function baseURL(): string {
 	const configured = Bun.env.CODEX_BASE_URL
 	if (configured === undefined || configured.length === 0) {
-		return DEFAULT_CODEX_ENDPOINT
+		return DEFAULT_CODEX_BASE_URL
 	}
-	return configured.endsWith('/responses')
-		? configured
-		: `${configured.replace(/\/$/, '')}/responses`
+	const normalized = configured.replace(/\/+$/, '')
+	return normalized.endsWith('/responses') ? normalized.slice(0, -'/responses'.length) : normalized
 }
 
 function sendRequest(
@@ -196,17 +196,17 @@ function sendRequest(
 	request: ResponsesRequest,
 	fetcher: Fetcher,
 ): Promise<Response> {
-	return fetcher(endpoint(), {
-		body: JSON.stringify(request),
-		headers: {
-			accept: 'text/event-stream',
-			authorization: `Bearer ${credentials.accessToken}`,
+	const client = new OpenAI({
+		apiKey: credentials.accessToken,
+		baseURL: baseURL(),
+		defaultHeaders: {
 			'chatgpt-account-id': credentials.accountId,
-			'content-type': 'application/json',
 			'user-agent': 'codex_cli_rs/0.144.4',
 		},
-		method: 'POST',
+		fetch: fetcher,
+		maxRetries: 0,
 	})
+	return client.responses.create(request).asResponse()
 }
 
 export interface CodexClient {

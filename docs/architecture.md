@@ -14,8 +14,17 @@
   fields. Refresh uses the current Codex OAuth endpoint and client ID when a token is
   expired or receives a 401.
 - Anthropic streaming follows the documented `message_start`, content block,
-  `message_delta`, and `message_stop` sequence. Tool calls stream as `tool_use` blocks
-  with partial JSON deltas.
+  `message_delta`, and `message_stop` sequence using the pinned Anthropic SDK event
+  types. Tool calls stream as `tool_use` blocks with partial JSON deltas. Refusals,
+  incomplete responses, failures, hosted-tool blocks, citations, and complete usage
+  objects are translated rather than silently discarded.
+- OpenAI reasoning summary and reasoning-text deltas stream as Anthropic `thinking`
+  blocks before text or tool blocks. If the upstream model elects not to expose a
+  reasoning summary, no synthetic thinking block is emitted. The complete OpenAI
+  reasoning item is encoded in a versioned opaque Anthropic signature and reconstructed
+  when Claude Code sends the thinking block back in later history.
+- The Bun request idle timeout is disabled per request so a quiet upstream reasoning
+  stream can remain open beyond Bun's ten-second default.
 - Claude Code compatibility includes system-role history messages, adaptive/disabled
   thinking, the CLI's `xhigh` effort value, assistant `output_text` history, and
   `fc_` function-call history IDs required by the subscription endpoint.
@@ -25,23 +34,45 @@
 - Tool execution remains Claude Code's responsibility. The proxy translates tool
   definitions, tool-use blocks, and tool results; it never executes model-supplied
   commands.
+- The pinned `@anthropic-ai/sdk` and `openai` declarations own provider request,
+  response, content-block, tool, and stream-event shapes. Claudex keeps only internal
+  accumulator state and shallow runtime checks at JSON/SSE trust boundaries.
+- Proven request mappings include text, images, PDF/plain-text files, structured JSON
+  output, mid-conversation system instructions, generic and deferred function tools,
+  current web search, server tool search, tool-choice controls, and parallel-tool
+  controls.
+- Unsupported or observably lossy Anthropic semantics return HTTP 400 with an
+  Anthropic `invalid_request_error` whose message starts with the SDK-shaped field
+  path. Sampling controls, custom stop sequences, provider cache controls, metadata,
+  inference geography, unsupported hosted tools, and untranslatable content variants
+  are never silently dropped.
 
-## Deliberately excluded
+## Backend limits
 
 - No WebSocket implementation: Claude Code's documented gateway contract is HTTP
   Messages/SSE, and the upstream Responses stream is sufficient for this boundary.
 - No compatibility fallback to Chat Completions: the Codex subscription route is a
   Responses endpoint and the request contract is explicit.
-- No image/file upload or provider-specific hosted tools in the first implementation.
-  Text, tool, reasoning-summary, and common image input blocks are translated; unknown
-  blocks produce a clear 400 response.
 - No external dependency for validation or results. The boundary uses narrow local
   result types so this small proxy does not need a runtime dependency tree.
+- Anthropic `max_tokens` is required and validated, but cannot be enforced upstream:
+  the live Codex backend rejects the public Responses `max_output_tokens` field.
+- The backend accepts current web search and server tool search, but rejects code
+  interpreter, shell/local shell, apply patch, explicit prompt cache controls,
+  metadata, sampling controls, and several public Responses request fields.
+- Anthropic document citation configuration, typed tool errors, search-result input,
+  tool references in generic function output, and provider-specific execution-result
+  blocks have no observably equivalent Codex contract and therefore fail explicitly.
 
 ## Risks
 
 - The Codex subscription route is not the public OpenAI API and can change without
   notice. The live smoke command is therefore a required release check, not a test
   fixture.
-- Claude Code may add new Anthropic request fields or SSE events. Unknown upstream
-  events are ignored, while unknown request content blocks fail explicitly.
+- Claude Code and both SDKs may add protocol variants. Unknown request blocks/tools
+  fail explicitly at their path; unknown upstream success events are ignored only when
+  they carry no output item, while unknown output items terminate as upstream mapping
+  errors.
+- Opaque reasoning signatures are Claudex-specific. Their version prefix and payload
+  validation are part of the adapter contract and must remain backward-compatible
+  when the encoding evolves.

@@ -1,5 +1,7 @@
 import { type CodexClient, createCodexClient } from './auth.ts'
 import { parseAnthropicRequest } from './anthropic.ts'
+import { type ClaudeClient, createClaudeClient } from './claude.ts'
+import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
 import { collectAnthropicResponse } from './response.ts'
 import { type Result, fail, ok } from './result.ts'
 import type { AnthropicRequest, ResponsesRequest } from './protocol.ts'
@@ -11,6 +13,7 @@ interface ServerOptions {
 	readonly hostname?: string
 	readonly authToken?: string
 	readonly client?: CodexClient
+	readonly claudeClient?: ClaudeClient
 	readonly modelOverride?: string
 	readonly reasoningOverride?: 'low' | 'medium' | 'high' | 'max'
 }
@@ -29,6 +32,20 @@ function errorResponse(message: string, status: number): Response {
 	)
 }
 
+function downstreamHeaders(upstream: Headers): Headers {
+	const headers = new Headers(upstream)
+	for (const name of [
+		'connection',
+		'content-encoding',
+		'content-length',
+		'keep-alive',
+		'transfer-encoding',
+	]) {
+		headers.delete(name)
+	}
+	return headers
+}
+
 function parseBody(request: Request): Promise<Result<unknown>> {
 	return request
 		.json()
@@ -42,6 +59,17 @@ function authorized(request: Request, token: string): boolean {
 		return true
 	}
 	return request.headers.get('x-api-key') === token
+}
+
+function isClaudeModel(model: string): boolean {
+	const normalizedModel = withoutContextSuffix(model)
+	return (
+		normalizedModel.startsWith('claude-') ||
+		normalizedModel === 'fable' ||
+		normalizedModel === 'haiku' ||
+		normalizedModel === 'opus' ||
+		normalizedModel === 'sonnet'
+	)
 }
 
 function modelOverride(options: ServerOptions): string | undefined {
@@ -81,7 +109,9 @@ function handleMessage(
 	request: Request,
 	options: ServerOptions,
 	client: CodexClient,
+	claudeClient: ClaudeClient,
 ): Promise<Response> {
+	const rawBody = request.clone().text()
 	return parseBody(request).then((body) => {
 		if (!body.ok) {
 			return errorResponse(body.error.message, body.error.status)
@@ -89,6 +119,20 @@ function handleMessage(
 		const parsed = parseAnthropicRequest(body.value)
 		if (!parsed.ok) {
 			return errorResponse(parsed.error.message, parsed.error.status)
+		}
+		if (isClaudeModel(parsed.value.model)) {
+			return rawBody.then((raw) =>
+				claudeClient.createMessage(raw, request.headers).then((upstream) => {
+					if (!upstream.ok) {
+						return errorResponse(upstream.error.message, upstream.error.status)
+					}
+					return new Response(upstream.value.body, {
+						headers: downstreamHeaders(upstream.value.headers),
+						status: upstream.value.status,
+						statusText: upstream.value.statusText,
+					})
+				}),
+			)
 		}
 		const translationOptions: TranslationOptions = {}
 		const selectedModel = modelOverride(options)
@@ -145,6 +189,7 @@ function handleRequest(
 	request: Request,
 	options: ServerOptions,
 	client: CodexClient,
+	claudeClient: ClaudeClient,
 ): Response | Promise<Response> {
 	const url = new URL(request.url)
 	if (request.method === 'GET' && url.pathname === '/health') {
@@ -164,27 +209,39 @@ function handleRequest(
 		return errorResponse('Unauthorized', 401)
 	}
 	if (isModels && request.method === 'GET') {
-		const model = modelOverride(options) ?? 'gpt-5.6-luna'
 		return jsonResponse({
-			data: [{ id: model, object: 'model', created: 0, owned_by: 'openai' }],
+			data: gatewayModels.map((model) => ({
+				context_window: model.contextWindow,
+				created: 0,
+				description: model.description,
+				display_name: model.displayName,
+				id: model.id,
+				object: 'model',
+				owned_by: 'openai-codex',
+			})),
 			object: 'list',
 		})
 	}
 	if (isMessages && request.method === 'POST') {
-		return handleMessage(request, options, client)
+		return handleMessage(request, options, client, claudeClient)
 	}
 	return errorResponse('Method not allowed', 405)
 }
 
 export function createServer(options: ServerOptions = {}): Bun.Server<unknown> {
 	const client = options.client === undefined ? createCodexClient() : options.client
+	const claudeClient =
+		options.claudeClient === undefined ? createClaudeClient() : options.claudeClient
 	const port = options.port === undefined ? Number(Bun.env.PORT ?? '8787') : options.port
 	const hostname = options.hostname === undefined ? '127.0.0.1' : options.hostname
 	return Bun.serve({
-		fetch: (request) => handleRequest(request, options, client),
+		fetch: (request, server) => {
+			server.timeout(request, 0)
+			return handleRequest(request, options, client, claudeClient)
+		},
 		hostname,
 		port: Number.isFinite(port) && port > 0 ? port : 8787,
 	})
 }
 
-export { handleRequest }
+export { handleRequest, isClaudeModel }

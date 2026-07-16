@@ -29,7 +29,7 @@ function parseBlock(block: string): Result<ResponsesEvent | undefined> {
 		if (!isRecord(parsed) || typeof parsed.type !== 'string') {
 			return fail('Codex returned an invalid SSE event', 502)
 		}
-		return ok(parsed as ResponsesEvent)
+		return ok(parsed as unknown as ResponsesEvent)
 	} catch (error: unknown) {
 		return fail('Unable to parse a Codex SSE event', 502, error)
 	}

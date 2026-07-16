@@ -1,261 +1,513 @@
-import { type Result, fail, ok } from './result.ts'
+import type Anthropic from '@anthropic-ai/sdk'
+import type OpenAI from 'openai'
+
+import { resolveModel } from './model-catalog.ts'
 import type {
-	AnthropicContentBlock,
 	AnthropicMessage,
 	AnthropicRequest,
-	AnthropicToolResultBlock,
-	AnthropicToolUseBlock,
-	JsonValue,
-	ResponsesFunctionCall,
-	ResponsesFunctionCallOutput,
-	ResponsesInputImage,
 	ResponsesInputItem,
-	ResponsesMessageContent,
-	ResponsesMessageInput,
 	ResponsesRequest,
 	ResponsesTool,
 	ResponsesToolChoice,
 } from './protocol.ts'
+import { type Result, fail, ok } from './result.ts'
+
+const SIGNATURE_PREFIX = 'claudex:v1:'
 
 export interface TranslationOptions {
 	readonly modelOverride?: string
 	readonly reasoningOverride?: 'low' | 'medium' | 'high' | 'max'
 }
 
-function encode(value: JsonValue): string {
-	const encoded = JSON.stringify(value)
-	return encoded === undefined ? 'null' : encoded
+function unsupported(path: string, capability: string): Result<never> {
+	return fail(`${path}: ${capability} is unsupported by Codex`, 400)
 }
 
-function contentText(content: string | readonly AnthropicContentBlock[] | undefined): string {
-	if (typeof content === 'string') {
-		return content
+function hasCacheControl(value: { readonly cache_control?: unknown }): boolean {
+	return value.cache_control !== undefined && value.cache_control !== null
+}
+
+function encodeReasoning(item: OpenAI.Responses.ResponseReasoningItem): string {
+	return `${SIGNATURE_PREFIX}${Buffer.from(JSON.stringify(item)).toString('base64url')}`
+}
+
+function decodeReasoning(
+	signature: string,
+	path: string,
+): Result<OpenAI.Responses.ResponseReasoningItem> {
+	if (!signature.startsWith(SIGNATURE_PREFIX)) {
+		return unsupported(path, 'foreign thinking signature')
 	}
-	if (content === undefined) {
-		return ''
-	}
-	const parts: string[] = []
-	for (const block of content) {
-		if (block.type === 'text') {
-			parts.push(block.text)
+	try {
+		const value = JSON.parse(
+			Buffer.from(signature.slice(SIGNATURE_PREFIX.length), 'base64url').toString(),
+		) as unknown
+		if (
+			typeof value !== 'object' ||
+			value === null ||
+			!('type' in value) ||
+			value.type !== 'reasoning' ||
+			!('id' in value) ||
+			typeof value.id !== 'string' ||
+			!('summary' in value) ||
+			!Array.isArray(value.summary)
+		) {
+			return fail(`${path}: malformed Claudex thinking signature`, 400)
 		}
-		if (block.type === 'thinking') {
-			parts.push(block.thinking)
-		}
-	}
-	return parts.join('')
-}
-
-function imageInput(block: {
-	readonly source: {
-		readonly type: 'base64' | 'url'
-		readonly media_type?: string
-		readonly data?: string
-		readonly url?: string
-	}
-}): ResponsesInputImage {
-	if (block.source.type === 'url') {
-		return block.source.url === undefined
-			? { type: 'input_image' }
-			: { image_url: block.source.url, type: 'input_image' }
-	}
-	const mediaType =
-		block.source.media_type === undefined ? 'application/octet-stream' : block.source.media_type
-	const data = block.source.data === undefined ? '' : block.source.data
-	return { image_url: `data:${mediaType};base64,${data}`, type: 'input_image' }
-}
-
-function textInput(text: string, role: 'user' | 'assistant'): ResponsesMessageContent {
-	return role === 'assistant' ? { text, type: 'output_text' } : { text, type: 'input_text' }
-}
-
-function functionCall(block: AnthropicToolUseBlock): ResponsesFunctionCall {
-	return {
-		arguments: encode(block.input),
-		call_id: block.id,
-		id: block.id.startsWith('fc_') ? block.id : `fc_${block.id}`,
-		name: block.name,
-		type: 'function_call',
+		return ok(value as OpenAI.Responses.ResponseReasoningItem)
+	} catch (error: unknown) {
+		return fail(`${path}: malformed Claudex thinking signature`, 400, error)
 	}
 }
 
-function functionCallOutput(block: AnthropicToolResultBlock): ResponsesFunctionCallOutput {
-	const output = contentText(block.content)
-	return {
-		call_id: block.tool_use_id,
-		output:
-			output === '' && block.content !== undefined ? encode(block.content as JsonValue) : output,
-		type: 'function_call_output',
+function inputText(text: string): OpenAI.Responses.ResponseInputText {
+	return { text, type: 'input_text' }
+}
+
+function outputText(text: string): OpenAI.Responses.ResponseOutputText {
+	return { annotations: [], text, type: 'output_text' }
+}
+
+function imageInput(
+	block: Anthropic.ImageBlockParam,
+	path: string,
+): Result<OpenAI.Responses.ResponseInputImage> {
+	if (hasCacheControl(block)) {
+		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
+	}
+	return ok({
+		detail: 'auto',
+		image_url:
+			block.source.type === 'url'
+				? block.source.url
+				: `data:${block.source.media_type};base64,${block.source.data}`,
+		type: 'input_image',
+	})
+}
+
+function documentInput(
+	block: Anthropic.DocumentBlockParam,
+	path: string,
+): Result<OpenAI.Responses.ResponseInputFile> {
+	if (typeof block.source !== 'object' || block.source === null || !('type' in block.source)) {
+		return fail(`${path}.source: must be an Anthropic document source`, 400)
+	}
+	if (hasCacheControl(block)) {
+		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
+	}
+	if (block.citations?.enabled === true) {
+		return unsupported(`${path}.citations`, 'input document citation configuration')
+	}
+	if (block.context !== undefined && block.context !== null) {
+		return unsupported(`${path}.context`, 'document context')
+	}
+	const filename = block.title === undefined || block.title === null ? 'document' : block.title
+	switch (block.source.type) {
+		case 'base64':
+			return ok({
+				detail: 'auto',
+				file_data: `data:${block.source.media_type};base64,${block.source.data}`,
+				filename: filename.endsWith('.pdf') ? filename : `${filename}.pdf`,
+				type: 'input_file',
+			})
+		case 'url':
+			return ok({ detail: 'auto', file_url: block.source.url, filename, type: 'input_file' })
+		case 'text':
+			return ok({
+				file_data: `data:text/plain;base64,${Buffer.from(block.source.data).toString('base64')}`,
+				filename: filename.includes('.') ? filename : `${filename}.txt`,
+				type: 'input_file',
+			})
+		case 'content':
+			return unsupported(`${path}.source.type`, 'content-backed documents')
 	}
 }
 
-function messageInput(
-	role: 'user' | 'assistant',
-	content: readonly ResponsesMessageContent[],
-): ResponsesMessageInput {
-	return { content, role, type: 'message' }
-}
-
-function messageItems(message: AnthropicMessage): ResponsesInputItem[] {
-	if (message.role === 'system') {
-		return []
+function toolResultOutput(
+	block: Anthropic.ToolResultBlockParam,
+	path: string,
+): Result<OpenAI.Responses.ResponseInputItem.FunctionCallOutput> {
+	if (hasCacheControl(block)) {
+		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
 	}
-	const role = message.role === 'assistant' ? 'assistant' : 'user'
-	if (typeof message.content === 'string') {
-		return [messageInput(role, [textInput(message.content, role)])]
+	if (block.is_error === true) {
+		return unsupported(`${path}.is_error`, 'typed tool errors')
 	}
-	const content: ResponsesMessageContent[] = []
-	const items: ResponsesInputItem[] = []
-	for (const block of message.content) {
-		switch (block.type) {
-			case 'text': {
-				content.push(textInput(block.text, role))
+	if (block.content === undefined || typeof block.content === 'string') {
+		return ok({
+			call_id: block.tool_use_id,
+			output: block.content ?? '',
+			type: 'function_call_output',
+		})
+	}
+	const output: OpenAI.Responses.ResponseFunctionCallOutputItemList = []
+	for (const [index, item] of block.content.entries()) {
+		const itemPath = `${path}.content[${index}]`
+		switch (item.type) {
+			case 'text':
+				if (hasCacheControl(item)) {
+					return unsupported(`${itemPath}.cache_control`, 'prompt cache breakpoints')
+				}
+				if (item.citations !== undefined && item.citations !== null) {
+					return unsupported(`${itemPath}.citations`, 'input text citations')
+				}
+				output.push(inputText(item.text))
+				break
+			case 'image': {
+				const image = imageInput(item, itemPath)
+				if (!image.ok) return image
+				output.push(image.value)
 				break
 			}
+			case 'document': {
+				const document = documentInput(item, itemPath)
+				if (!document.ok) return document
+				output.push(document.value)
+				break
+			}
+			case 'search_result':
+				return unsupported(`${itemPath}.type`, 'search result tool output')
+			case 'tool_reference':
+				return unsupported(`${itemPath}.type`, 'tool reference output')
+		}
+	}
+	return ok({ call_id: block.tool_use_id, output, type: 'function_call_output' })
+}
+
+function assistantMessage(
+	content: OpenAI.Responses.ResponseOutputMessage['content'],
+): OpenAI.Responses.ResponseOutputMessage {
+	return {
+		content,
+		id: `msg_${crypto.randomUUID().replaceAll('-', '')}`,
+		role: 'assistant',
+		status: 'completed',
+		type: 'message',
+	}
+}
+
+function messageItems(
+	message: AnthropicMessage,
+	messageIndex: number,
+): Result<ResponsesInputItem[]> {
+	const path = `messages[${messageIndex}]`
+	if (message.role === 'system') return ok([])
+	if (typeof message.content === 'string') {
+		return ok([
+			message.role === 'assistant'
+				? assistantMessage([outputText(message.content)])
+				: { content: [inputText(message.content)], role: message.role, type: 'message' },
+		])
+	}
+	const items: ResponsesInputItem[] = []
+	const input: OpenAI.Responses.ResponseInputContent[] = []
+	const output: OpenAI.Responses.ResponseOutputMessage['content'] = []
+	const flush = (): void => {
+		if (message.role === 'assistant' && output.length > 0) {
+			items.push(assistantMessage(output.splice(0)))
+		} else if (message.role !== 'assistant' && input.length > 0) {
+			items.push({ content: input.splice(0), role: message.role, type: 'message' })
+		}
+	}
+	for (const [index, block] of message.content.entries()) {
+		const blockPath = `${path}.content[${index}]`
+		switch (block.type) {
+			case 'text':
+				if (hasCacheControl(block)) {
+					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
+				}
+				if (block.citations !== undefined && block.citations !== null) {
+					return unsupported(`${blockPath}.citations`, 'input text citations')
+				}
+				if (message.role === 'assistant') output.push(outputText(block.text))
+				else input.push(inputText(block.text))
+				break
 			case 'image': {
-				content.push(imageInput(block))
+				if (message.role === 'assistant') {
+					return unsupported(`${blockPath}.type`, 'assistant image history')
+				}
+				const image = imageInput(block, blockPath)
+				if (!image.ok) return image
+				input.push(image.value)
+				break
+			}
+			case 'document': {
+				if (message.role === 'assistant') {
+					return unsupported(`${blockPath}.type`, 'assistant document history')
+				}
+				const document = documentInput(block, blockPath)
+				if (!document.ok) return document
+				input.push(document.value)
 				break
 			}
 			case 'thinking': {
-				if (message.role === 'assistant') content.push(textInput(block.thinking, role))
+				if (message.role !== 'assistant') {
+					return unsupported(`${blockPath}.type`, 'user thinking history')
+				}
+				flush()
+				const reasoning = decodeReasoning(block.signature, `${blockPath}.signature`)
+				if (!reasoning.ok) return reasoning
+				items.push(reasoning.value)
 				break
 			}
-			case 'tool_use': {
-				items.push(functionCall(block))
+			case 'tool_use':
+				flush()
+				if (hasCacheControl(block)) {
+					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
+				}
+				items.push({
+					arguments: JSON.stringify(block.input),
+					call_id: block.id,
+					id: block.id.startsWith('fc_') ? block.id : `fc_${block.id}`,
+					name: block.name,
+					type: 'function_call',
+				})
 				break
-			}
 			case 'tool_result': {
-				items.push(functionCallOutput(block))
+				flush()
+				const toolOutput = toolResultOutput(block, blockPath)
+				if (!toolOutput.ok) return toolOutput
+				items.push(toolOutput.value)
 				break
 			}
+			case 'mid_conv_system':
+				flush()
+				if (hasCacheControl(block)) {
+					return unsupported(`${blockPath}.cache_control`, 'prompt cache breakpoints')
+				}
+				items.push({
+					content: block.content.map((part) => inputText(part.text)),
+					role: 'developer',
+					type: 'message',
+				})
+				break
+			default:
+				return unsupported(`${blockPath}.type`, `Anthropic content block ${block.type}`)
 		}
 	}
-	if (content.length > 0) {
-		items.unshift(messageInput(role, content))
-	}
-	return items
+	flush()
+	return ok(items)
 }
 
-function systemText(request: AnthropicRequest): string {
+function systemText(request: AnthropicRequest): Result<string> {
 	const parts: string[] = []
-	if (request.system !== undefined) {
-		if (typeof request.system === 'string') {
-			parts.push(request.system)
-		} else {
-			for (const block of request.system) {
-				parts.push(block.text)
+	if (typeof request.system === 'string') {
+		parts.push(request.system)
+	} else if (request.system !== undefined) {
+		for (const [index, block] of request.system.entries()) {
+			if (hasCacheControl(block)) {
+				return unsupported(`system[${index}].cache_control`, 'prompt cache breakpoints')
 			}
+			if (block.citations !== undefined && block.citations !== null) {
+				return unsupported(`system[${index}].citations`, 'system text citations')
+			}
+			parts.push(block.text)
 		}
 	}
 	for (const message of request.messages) {
-		if (message.role === 'system') {
-			parts.push(contentText(message.content))
+		if (message.role !== 'system') continue
+		if (typeof message.content === 'string') {
+			parts.push(message.content)
+			continue
+		}
+		for (const block of message.content) {
+			if (block.type !== 'text') {
+				return unsupported('messages[].content[].type', 'non-text system history')
+			}
+			parts.push(block.text)
 		}
 	}
-	return parts.join('\n\n')
+	return ok(parts.join('\n\n'))
 }
 
 function reasoningEffort(
 	request: AnthropicRequest,
 	options: TranslationOptions,
-): ResponsesRequest['reasoning']['effort'] {
+): Result<ResponsesRequest['reasoning']['effort']> {
 	const explicit = options.reasoningOverride
-	if (explicit === 'max') {
-		return 'xhigh'
+	if (explicit !== undefined) return ok(explicit === 'max' ? 'xhigh' : explicit)
+	if (request.output_config?.effort !== undefined && request.output_config.effort !== null) {
+		return ok(request.output_config.effort === 'max' ? 'xhigh' : request.output_config.effort)
 	}
-	if (explicit !== undefined) {
-		return explicit
+	if (request.thinking === undefined || request.thinking.type === 'adaptive') return ok('medium')
+	if (request.thinking.type === 'disabled') return ok('none')
+	if (request.thinking.display === 'omitted') {
+		return unsupported('thinking.display', 'omitted reasoning display')
 	}
-	if (request.output_config !== undefined && request.output_config.effort !== undefined) {
-		return request.output_config.effort === 'max' ? 'xhigh' : request.output_config.effort
-	}
-	if (request.thinking !== undefined) {
-		if (request.thinking.type === 'disabled') {
-			return 'none'
-		}
-		if (request.thinking.type === 'adaptive') {
-			return 'medium'
-		}
-		if (request.thinking.budget_tokens <= 2048) {
-			return 'low'
-		}
-		if (request.thinking.budget_tokens <= 8192) {
-			return 'medium'
-		}
-		if (request.thinking.budget_tokens <= 16_384) {
-			return 'high'
-		}
-		return 'xhigh'
-	}
-	return 'medium'
+	if (request.thinking.budget_tokens <= 2048) return ok('low')
+	if (request.thinking.budget_tokens <= 8192) return ok('medium')
+	if (request.thinking.budget_tokens <= 16_384) return ok('high')
+	return ok('xhigh')
 }
 
-function modelName(request: AnthropicRequest, options: TranslationOptions): string {
-	if (options.modelOverride !== undefined && options.modelOverride.length > 0) {
-		return options.modelOverride
-	}
-	if (
-		request.model.startsWith('claude-') ||
-		request.model === 'sonnet' ||
-		request.model === 'opus' ||
-		request.model === 'haiku'
-	) {
-		return 'gpt-5.6-luna'
-	}
-	return request.model
+function caller(
+	value: readonly string[] | undefined,
+): Array<'direct' | 'programmatic'> | undefined {
+	if (value === undefined) return undefined
+	const mapped = new Set<'direct' | 'programmatic'>()
+	for (const item of value) mapped.add(item === 'direct' ? 'direct' : 'programmatic')
+	return [...mapped]
 }
 
-type AnthropicTool = NonNullable<AnthropicRequest['tools']>[number]
-
-function responseTool(tool: AnthropicTool): ResponsesTool {
-	return {
-		name: tool.name,
-		parameters: tool.input_schema,
-		type: 'function',
-		...(tool.description === undefined ? {} : { description: tool.description }),
+function responseTool(tool: Anthropic.ToolUnion, index: number): Result<ResponsesTool> {
+	const path = `tools[${index}]`
+	if (hasCacheControl(tool)) {
+		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
+	}
+	switch (tool.type) {
+		case undefined:
+		case null:
+		case 'custom':
+			if (tool.eager_input_streaming !== undefined && tool.eager_input_streaming !== null) {
+				return unsupported(`${path}.eager_input_streaming`, 'eager tool input streaming')
+			}
+			if (tool.input_examples !== undefined) {
+				return unsupported(`${path}.input_examples`, 'tool input examples')
+			}
+			const allowedCallers = caller(tool.allowed_callers)
+			const functionTool: OpenAI.Responses.FunctionTool = {
+				name: tool.name,
+				parameters: tool.input_schema,
+				strict: tool.strict ?? false,
+				type: 'function',
+				...(allowedCallers === undefined ? {} : { allowed_callers: allowedCallers }),
+				...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
+				...(tool.description === undefined ? {} : { description: tool.description }),
+			}
+			return ok(functionTool)
+		case 'web_search_20250305':
+		case 'web_search_20260209':
+		case 'web_search_20260318':
+			if (tool.blocked_domains !== undefined && tool.blocked_domains !== null) {
+				return unsupported(`${path}.blocked_domains`, 'blocked web-search domains')
+			}
+			if (tool.max_uses !== undefined && tool.max_uses !== null) {
+				return unsupported(`${path}.max_uses`, 'web-search use limits')
+			}
+			if ('response_inclusion' in tool && tool.response_inclusion !== undefined) {
+				return unsupported(`${path}.response_inclusion`, 'web-search response inclusion')
+			}
+			if (tool.defer_loading === true) {
+				return unsupported(`${path}.defer_loading`, 'deferred hosted web search')
+			}
+			return ok({
+				type: 'web_search',
+				...(tool.allowed_domains === undefined || tool.allowed_domains === null
+					? {}
+					: { filters: { allowed_domains: tool.allowed_domains } }),
+				...(tool.user_location === undefined ? {} : { user_location: tool.user_location }),
+			})
+		case 'tool_search_tool_bm25':
+		case 'tool_search_tool_bm25_20251119':
+		case 'tool_search_tool_regex':
+		case 'tool_search_tool_regex_20251119':
+			return ok({ execution: 'server', type: 'tool_search' })
+		default:
+			return unsupported(`${path}.type`, `Anthropic tool ${tool.type}`)
 	}
 }
 
-function toolChoice(request: AnthropicRequest): ResponsesToolChoice {
+function toolChoice(request: AnthropicRequest): Result<ResponsesToolChoice> {
 	const choice = request.tool_choice
-	if (choice === undefined || choice.type === 'auto') {
-		return 'auto'
+	if (choice === undefined || choice.type === 'auto') return ok('auto')
+	if (choice.type === 'none') return ok('none')
+	if (choice.type === 'any') return ok('required')
+	const tool = request.tools?.find((candidate) => candidate.name === choice.name)
+	if (
+		tool !== undefined &&
+		tool.type !== undefined &&
+		tool.type !== null &&
+		tool.type !== 'custom'
+	) {
+		return unsupported('tool_choice.name', 'forcing a hosted Anthropic tool')
 	}
-	if (choice.type === 'any') {
-		return 'required'
+	return ok({ name: choice.name, type: 'function' })
+}
+
+function validateRequestCapabilities(request: AnthropicRequest): Result<void> {
+	if (request.temperature !== undefined) return unsupported('temperature', 'sampling temperature')
+	if (request.top_p !== undefined) return unsupported('top_p', 'nucleus sampling')
+	if (request.top_k !== undefined) return unsupported('top_k', 'top-k sampling')
+	if (request.stop_sequences !== undefined && request.stop_sequences.length > 0) {
+		return unsupported('stop_sequences', 'custom stop sequences')
 	}
-	return { name: choice.name, type: 'function' }
+	if (request.metadata?.user_id !== undefined && request.metadata.user_id !== null) {
+		return unsupported('metadata.user_id', 'request user metadata')
+	}
+	if (request.cache_control !== undefined && request.cache_control !== null) {
+		return unsupported('cache_control', 'prompt cache control')
+	}
+	if (request.container !== undefined && request.container !== null) {
+		return unsupported('container', 'container reuse')
+	}
+	if (request.inference_geo !== undefined && request.inference_geo !== null) {
+		return unsupported('inference_geo', 'inference geography')
+	}
+	if (request.user_profile_id !== undefined) {
+		return unsupported('user_profile_id', 'user profile attribution')
+	}
+	return ok(undefined)
 }
 
 export function toResponsesRequest(
 	request: AnthropicRequest,
 	options: TranslationOptions = {},
 ): Result<ResponsesRequest> {
+	const capabilities = validateRequestCapabilities(request)
+	if (!capabilities.ok) return capabilities
+	const instructions = systemText(request)
+	if (!instructions.ok) return instructions
+	const effort = reasoningEffort(request, options)
+	if (!effort.ok) return effort
 	const input: ResponsesInputItem[] = []
-	for (const message of request.messages) {
-		const items = messageItems(message)
-		for (const item of items) {
-			input.push(item)
-		}
+	for (const [index, message] of request.messages.entries()) {
+		const items = messageItems(message, index)
+		if (!items.ok) return items
+		input.push(...items.value)
 	}
-	if (input.length === 0) {
-		return fail('messages contain no model input', 400)
+	if (input.length === 0) return fail('messages: contains no model input', 400)
+	const tools: ResponsesTool[] = []
+	for (const [index, sourceTool] of (request.tools ?? []).entries()) {
+		const tool = responseTool(sourceTool, index)
+		if (!tool.ok) return tool
+		tools.push(tool.value)
 	}
-	const tools = request.tools === undefined ? undefined : request.tools.map(responseTool)
-	return ok({
-		model: modelName(request, options),
-		instructions: systemText(request),
+	const choice = toolChoice(request)
+	if (!choice.ok) return choice
+	const requestedModel =
+		options.modelOverride !== undefined && options.modelOverride.length > 0
+			? options.modelOverride
+			: request.model
+	const format = request.output_config?.format
+	const translated: ResponsesRequest = {
+		include: ['reasoning.encrypted_content', 'web_search_call.action.sources'],
 		input,
-		...(tools === undefined ? {} : { tools }),
-		tool_choice: toolChoice(request),
-		parallel_tool_calls: true,
-		reasoning: { effort: reasoningEffort(request, options), summary: 'concise' },
+		instructions: instructions.value,
+		model: resolveModel(requestedModel),
+		parallel_tool_calls:
+			request.tool_choice === undefined ||
+			request.tool_choice.type === 'none' ||
+			request.tool_choice.disable_parallel_tool_use !== true,
+		reasoning: { effort: effort.value, summary: 'concise' },
+		...(request.service_tier === 'standard_only' ? { service_tier: 'default' as const } : {}),
 		store: false,
 		stream: true,
-		include: [],
-		...(request.temperature === undefined ? {} : { temperature: request.temperature }),
-		...(request.top_p === undefined ? {} : { top_p: request.top_p }),
-		...(request.service_tier === undefined ? {} : { service_tier: request.service_tier }),
-		...(request.metadata === undefined ? {} : { client_metadata: request.metadata }),
-	})
+		...(format === undefined || format === null
+			? {}
+			: {
+					text: {
+						format: {
+							name: 'anthropic_output',
+							schema: format.schema,
+							strict: true,
+							type: 'json_schema',
+						},
+					},
+				}),
+		tool_choice: choice.value,
+		...(tools.length === 0 ? {} : { tools }),
+	}
+	return ok(translated)
 }
+
+export { decodeReasoning, encodeReasoning }
