@@ -118,9 +118,6 @@ function toolResultOutput(
 	block: Anthropic.ToolResultBlockParam,
 	path: string,
 ): Result<OpenAI.Responses.ResponseInputItem.FunctionCallOutput> {
-	if (block.is_error === true) {
-		return unsupported(`${path}.is_error`, 'typed tool errors')
-	}
 	if (block.content === undefined || typeof block.content === 'string') {
 		return ok({
 			call_id: block.tool_use_id,
@@ -404,9 +401,6 @@ function validateRequestCapabilities(request: Anthropic.MessageCreateParams): Re
 	if (request.top_k !== undefined) return unsupported('top_k', 'top-k sampling')
 	if (request.stop_sequences !== undefined && request.stop_sequences.length > 0) {
 		return unsupported('stop_sequences', 'custom stop sequences')
-	}
-	if (request.cache_control !== undefined && request.cache_control !== null) {
-		return unsupported('cache_control', 'prompt cache control')
 	}
 	if (request.container !== undefined && request.container !== null) {
 		return unsupported('container', 'container reuse')

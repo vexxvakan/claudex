@@ -65,11 +65,13 @@
 - The backend accepts current web search and server tool search, but rejects code
   interpreter, shell/local shell, apply patch, explicit prompt cache controls,
   metadata, sampling controls, and several public Responses request fields. The
-  adapter omits Claude Code's `metadata.user_id` and Anthropic cache breakpoints,
+  adapter omits Claude Code's `metadata.user_id` and Anthropic cache annotations,
   while sending Codex's `prompt_cache_key`.
-- Anthropic document citation configuration, typed tool errors, search-result input,
-  tool references in generic function output, and provider-specific execution-result
-  blocks have no observably equivalent Codex contract and therefore fail explicitly.
+- Anthropic document citation configuration, search-result input, tool references in
+  generic function output, and provider-specific execution-result blocks have no
+  observably equivalent Codex contract and therefore fail explicitly. Anthropic
+  `tool_result.is_error` is accepted and omitted because Codex function outputs have
+  no typed error flag; the returned tool content remains available to the model.
 
 ## Risks
 
