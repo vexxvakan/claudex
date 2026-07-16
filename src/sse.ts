@@ -1,5 +1,6 @@
+import type OpenAI from 'openai'
+
 import { type Result, fail, ok } from './result.ts'
-import type { ResponsesEvent } from './protocol.ts'
 
 interface RecordValue {
 	readonly [key: string]: unknown
@@ -9,7 +10,7 @@ function isRecord(value: unknown): value is RecordValue {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseBlock(block: string): Result<ResponsesEvent | undefined> {
+function parseBlock(block: string): Result<OpenAI.Responses.ResponseStreamEvent | undefined> {
 	const lines = block.split('\n')
 	const data: string[] = []
 	for (const line of lines) {
@@ -29,13 +30,13 @@ function parseBlock(block: string): Result<ResponsesEvent | undefined> {
 		if (!isRecord(parsed) || typeof parsed.type !== 'string') {
 			return fail('Codex returned an invalid SSE event', 502)
 		}
-		return ok(parsed as unknown as ResponsesEvent)
+		return ok(parsed as unknown as OpenAI.Responses.ResponseStreamEvent)
 	} catch (error: unknown) {
 		return fail('Unable to parse a Codex SSE event', 502, error)
 	}
 }
 
-export type SseHandler = (event: ResponsesEvent) => Result<void>
+export type SseHandler = (event: OpenAI.Responses.ResponseStreamEvent) => Result<void>
 
 export function consumeSse(
 	body: ReadableStream<Uint8Array>,

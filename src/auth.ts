@@ -2,7 +2,6 @@ import { chmod, rename, unlink } from 'node:fs/promises'
 import OpenAI from 'openai'
 
 import { type Result, fail, ok } from './result.ts'
-import type { ResponsesRequest } from './protocol.ts'
 
 const DEFAULT_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 const DEFAULT_REFRESH_ENDPOINT = 'https://auth.openai.com/oauth/token'
@@ -193,7 +192,7 @@ function baseURL(): string {
 
 function sendRequest(
 	credentials: CodexCredentials,
-	request: ResponsesRequest,
+	request: OpenAI.Responses.ResponseCreateParamsStreaming,
 	fetcher: Fetcher,
 ): Promise<Response> {
 	const client = new OpenAI({
@@ -210,7 +209,9 @@ function sendRequest(
 }
 
 export interface CodexClient {
-	readonly createResponse: (request: ResponsesRequest) => Promise<Result<Response>>
+	readonly createResponse: (
+		request: OpenAI.Responses.ResponseCreateParamsStreaming,
+	) => Promise<Result<Response>>
 }
 
 export function createCodexClient(fetcher: Fetcher = fetch): CodexClient {
@@ -224,7 +225,9 @@ export function createCodexClient(fetcher: Fetcher = fetch): CodexClient {
 		})
 		return refreshPromise
 	}
-	const createResponse = (request: ResponsesRequest): Promise<Result<Response>> =>
+	const createResponse = (
+		request: OpenAI.Responses.ResponseCreateParamsStreaming,
+	): Promise<Result<Response>> =>
 		readAuth(authPath()).then((loaded) => {
 			if (!loaded.ok) {
 				return loaded

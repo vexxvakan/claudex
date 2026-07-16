@@ -1,12 +1,14 @@
+import type Anthropic from '@anthropic-ai/sdk'
+import type OpenAI from 'openai'
+
 import { type CodexClient, createCodexClient } from './auth.ts'
 import { parseAnthropicRequest } from './anthropic.ts'
 import { type ClaudeClient, createClaudeClient } from './claude.ts'
 import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
 import { collectAnthropicResponse } from './response.ts'
 import { type Result, fail, ok } from './result.ts'
-import type { AnthropicRequest, ResponsesRequest } from './protocol.ts'
 import { createAnthropicStream } from './stream.ts'
-import { type TranslationOptions, toResponsesRequest } from './translate.ts'
+import { toResponsesRequest } from './translate.ts'
 
 interface ServerOptions {
 	readonly port?: number
@@ -111,7 +113,6 @@ function handleMessage(
 	client: CodexClient,
 	claudeClient: ClaudeClient,
 ): Promise<Response> {
-	const rawBody = request.clone().text()
 	return parseBody(request).then((body) => {
 		if (!body.ok) {
 			return errorResponse(body.error.message, body.error.status)
@@ -121,28 +122,23 @@ function handleMessage(
 			return errorResponse(parsed.error.message, parsed.error.status)
 		}
 		if (isClaudeModel(parsed.value.model)) {
-			return rawBody.then((raw) =>
-				claudeClient.createMessage(raw, request.headers).then((upstream) => {
-					if (!upstream.ok) {
-						return errorResponse(upstream.error.message, upstream.error.status)
-					}
-					return new Response(upstream.value.body, {
-						headers: downstreamHeaders(upstream.value.headers),
-						status: upstream.value.status,
-						statusText: upstream.value.statusText,
-					})
-				}),
-			)
+			return claudeClient.createMessage(parsed.value, request.headers).then((upstream) => {
+				if (!upstream.ok) {
+					return errorResponse(upstream.error.message, upstream.error.status)
+				}
+				return new Response(upstream.value.body, {
+					headers: downstreamHeaders(upstream.value.headers),
+					status: upstream.value.status,
+					statusText: upstream.value.statusText,
+				})
+			})
 		}
-		const translationOptions: TranslationOptions = {}
 		const selectedModel = modelOverride(options)
 		const selectedReasoning = reasoningOverride(options)
-		const configuredOptions: TranslationOptions = {
+		const translated = toResponsesRequest(parsed.value, {
 			...(selectedModel === undefined ? {} : { modelOverride: selectedModel }),
 			...(selectedReasoning === undefined ? {} : { reasoningOverride: selectedReasoning }),
-		}
-		Object.assign(translationOptions, configuredOptions)
-		const translated = toResponsesRequest(parsed.value, translationOptions)
+		})
 		if (!translated.ok) {
 			return errorResponse(translated.error.message, translated.error.status)
 		}
@@ -151,8 +147,8 @@ function handleMessage(
 }
 
 function sendAnthropicResponse(
-	request: AnthropicRequest,
-	translated: ResponsesRequest,
+	request: Anthropic.MessageCreateParams,
+	translated: OpenAI.Responses.ResponseCreateParamsStreaming,
 	client: CodexClient,
 ): Promise<Response> {
 	return client.createResponse(translated).then((upstream) => {
@@ -167,7 +163,7 @@ function sendAnthropicResponse(
 			return errorResponse('Codex returned an empty response stream', 502)
 		}
 		if (request.stream) {
-			return new Response(createAnthropicStream(body, translated.model), {
+			return new Response(createAnthropicStream(body, translated.model ?? request.model), {
 				headers: {
 					'cache-control': 'no-cache',
 					connection: 'keep-alive',
@@ -177,7 +173,7 @@ function sendAnthropicResponse(
 				status: 200,
 			})
 		}
-		return collectAnthropicResponse(body, translated.model).then((result) =>
+		return collectAnthropicResponse(body, translated.model ?? request.model).then((result) =>
 			result.ok
 				? jsonResponse(result.value)
 				: errorResponse(result.error.message, result.error.status),
@@ -243,5 +239,3 @@ export function createServer(options: ServerOptions = {}): Bun.Server<unknown> {
 		port: Number.isFinite(port) && port > 0 ? port : 8787,
 	})
 }
-
-export { handleRequest, isClaudeModel }

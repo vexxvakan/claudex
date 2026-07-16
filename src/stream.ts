@@ -1,11 +1,11 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
-import type { ResponsesEvent } from './protocol.ts'
 import {
 	type ResponseAccumulator,
 	applyResponseEvent,
 	createAccumulator,
+	hostedBlocks,
 	toAnthropicResponse,
 	usage,
 } from './response.ts'
@@ -143,68 +143,6 @@ function emitAtomicBlock(
 	} satisfies Anthropic.RawContentBlockStopEvent)
 }
 
-function hostedBlocks(
-	item: OpenAI.Responses.ResponseOutputItem,
-): readonly Anthropic.ContentBlock[] {
-	switch (item.type) {
-		case 'web_search_call': {
-			const queries =
-				item.action.type === 'search'
-					? (item.action.queries ?? (item.action.query === undefined ? [] : [item.action.query]))
-					: []
-			const sources = item.action.type === 'search' ? (item.action.sources ?? []) : []
-			return [
-				{
-					caller: { type: 'direct' },
-					id: item.id,
-					input: { query: queries.join(' ') },
-					name: 'web_search',
-					type: 'server_tool_use',
-				},
-				{
-					caller: { type: 'direct' },
-					content: sources.map((source) => ({
-						encrypted_content: Buffer.from(source.url).toString('base64url'),
-						page_age: null,
-						title: source.url,
-						type: 'web_search_result',
-						url: source.url,
-					})),
-					tool_use_id: item.id,
-					type: 'web_search_tool_result',
-				},
-			]
-		}
-		case 'tool_search_call':
-			return [
-				{
-					caller: { type: 'direct' },
-					id: item.call_id ?? item.id,
-					input: item.arguments,
-					name: 'tool_search_tool_bm25',
-					type: 'server_tool_use',
-				},
-			]
-		case 'tool_search_output':
-			return [
-				{
-					content: {
-						tool_references: item.tools.flatMap((tool) =>
-							'name' in tool && typeof tool.name === 'string'
-								? [{ tool_name: tool.name, type: 'tool_reference' as const }]
-								: [],
-						),
-						type: 'tool_search_tool_search_result',
-					},
-					tool_use_id: item.call_id ?? item.id,
-					type: 'tool_search_tool_result',
-				},
-			]
-		default:
-			return []
-	}
-}
-
 function complete(
 	state: StreamState,
 	controller: ReadableStreamDefaultController<Uint8Array>,
@@ -238,7 +176,7 @@ function complete(
 function processEvent(
 	state: StreamState,
 	controller: ReadableStreamDefaultController<Uint8Array>,
-	event: ResponsesEvent,
+	event: OpenAI.Responses.ResponseStreamEvent,
 ): Result<void> {
 	const applied = applyResponseEvent(state.accumulator, event)
 	if (!applied.ok) return applied

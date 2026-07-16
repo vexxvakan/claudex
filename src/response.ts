@@ -1,7 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
-import type { AnthropicResponse, ResponsesEvent } from './protocol.ts'
 import { type Result, fail, ok } from './result.ts'
 import { consumeSse } from './sse.ts'
 import { encodeReasoning } from './translate.ts'
@@ -40,7 +39,7 @@ export interface ResponseAccumulator {
 	error: string | undefined
 }
 
-function usage(inputTokens: number, outputTokens: number): Anthropic.Usage {
+export function usage(inputTokens: number, outputTokens: number): Anthropic.Usage {
 	return {
 		cache_creation: null,
 		cache_creation_input_tokens: null,
@@ -155,63 +154,65 @@ function addCitation(
 	if (!exists) accumulator.citations.push(value)
 }
 
-function webSearchBlocks(
-	item: OpenAI.Responses.ResponseFunctionWebSearch,
-): [Anthropic.ServerToolUseBlock, Anthropic.WebSearchToolResultBlock] {
-	const queries =
-		item.action.type === 'search'
-			? (item.action.queries ?? (item.action.query === undefined ? [] : [item.action.query]))
-			: []
-	const sources = item.action.type === 'search' ? (item.action.sources ?? []) : []
-	return [
-		{
-			caller: { type: 'direct' },
-			id: item.id,
-			input: { query: queries.join(' ') },
-			name: 'web_search',
-			type: 'server_tool_use',
-		},
-		{
-			caller: { type: 'direct' },
-			content: sources.map((source) => ({
-				encrypted_content: Buffer.from(source.url).toString('base64url'),
-				page_age: null,
-				title: source.url,
-				type: 'web_search_result',
-				url: source.url,
-			})),
-			tool_use_id: item.id,
-			type: 'web_search_tool_result',
-		},
-	]
-}
-
-function toolSearchCallBlock(
-	item: OpenAI.Responses.ResponseToolSearchCall,
-): Anthropic.ServerToolUseBlock {
-	return {
-		caller: { type: 'direct' },
-		id: item.call_id ?? item.id,
-		input: item.arguments,
-		name: 'tool_search_tool_bm25',
-		type: 'server_tool_use',
-	}
-}
-
-function toolSearchResultBlock(
-	item: OpenAI.Responses.ResponseToolSearchOutputItem,
-): Anthropic.ToolSearchToolResultBlock {
-	return {
-		content: {
-			tool_references: item.tools.flatMap((tool) =>
-				'name' in tool && typeof tool.name === 'string'
-					? [{ tool_name: tool.name, type: 'tool_reference' as const }]
-					: [],
-			),
-			type: 'tool_search_tool_search_result',
-		},
-		tool_use_id: item.call_id ?? item.id,
-		type: 'tool_search_tool_result',
+export function hostedBlocks(
+	item: OpenAI.Responses.ResponseOutputItem,
+): readonly Anthropic.ContentBlock[] {
+	switch (item.type) {
+		case 'web_search_call': {
+			const queries =
+				item.action.type === 'search'
+					? (item.action.queries ?? (item.action.query === undefined ? [] : [item.action.query]))
+					: []
+			const sources = item.action.type === 'search' ? (item.action.sources ?? []) : []
+			return [
+				{
+					caller: { type: 'direct' },
+					id: item.id,
+					input: { query: queries.join(' ') },
+					name: 'web_search',
+					type: 'server_tool_use',
+				},
+				{
+					caller: { type: 'direct' },
+					content: sources.map((source) => ({
+						encrypted_content: Buffer.from(source.url).toString('base64url'),
+						page_age: null,
+						title: source.url,
+						type: 'web_search_result',
+						url: source.url,
+					})),
+					tool_use_id: item.id,
+					type: 'web_search_tool_result',
+				},
+			]
+		}
+		case 'tool_search_call':
+			return [
+				{
+					caller: { type: 'direct' },
+					id: item.call_id ?? item.id,
+					input: item.arguments,
+					name: 'tool_search_tool_bm25',
+					type: 'server_tool_use',
+				},
+			]
+		case 'tool_search_output':
+			return [
+				{
+					content: {
+						tool_references: item.tools.flatMap((tool) =>
+							'name' in tool && typeof tool.name === 'string'
+								? [{ tool_name: tool.name, type: 'tool_reference' as const }]
+								: [],
+						),
+						type: 'tool_search_tool_search_result',
+					},
+					tool_use_id: item.call_id ?? item.id,
+					type: 'tool_search_tool_result',
+				},
+			]
+		default:
+			return []
 	}
 }
 
@@ -233,27 +234,15 @@ function applyOutputItem(
 		case 'function_call':
 			addTool(accumulator, item, outputIndex)
 			return ok(undefined)
-		case 'web_search_call': {
-			const blocks = webSearchBlocks(item)
+		case 'web_search_call':
+		case 'tool_search_call':
+		case 'tool_search_output': {
+			const blocks = hostedBlocks(item)
 			accumulator.hosted.push(
 				...blocks.map((block, subIndex) => ({ block, outputIndex, subIndex })),
 			)
 			return ok(undefined)
 		}
-		case 'tool_search_call':
-			accumulator.hosted.push({
-				block: toolSearchCallBlock(item),
-				outputIndex,
-				subIndex: 0,
-			})
-			return ok(undefined)
-		case 'tool_search_output':
-			accumulator.hosted.push({
-				block: toolSearchResultBlock(item),
-				outputIndex,
-				subIndex: 0,
-			})
-			return ok(undefined)
 		case 'additional_tools':
 			return ok(undefined)
 		default:
@@ -291,7 +280,7 @@ function applyTerminal(
 
 export function applyResponseEvent(
 	accumulator: ResponseAccumulator,
-	event: ResponsesEvent,
+	event: OpenAI.Responses.ResponseStreamEvent,
 ): Result<void> {
 	switch (event.type) {
 		case 'response.created':
@@ -446,7 +435,7 @@ function responseContent(accumulator: ResponseAccumulator): Result<Anthropic.Con
 	return ok(ordered.map((item) => item.block))
 }
 
-export function toAnthropicResponse(accumulator: ResponseAccumulator): Result<AnthropicResponse> {
+export function toAnthropicResponse(accumulator: ResponseAccumulator): Result<Anthropic.Message> {
 	if (accumulator.error !== undefined || accumulator.status === 'failed') {
 		return fail(accumulator.error ?? 'Codex response failed', 502)
 	}
@@ -482,11 +471,9 @@ export function toAnthropicResponse(accumulator: ResponseAccumulator): Result<An
 export function collectAnthropicResponse(
 	body: ReadableStream<Uint8Array>,
 	model: string,
-): Promise<Result<AnthropicResponse>> {
+): Promise<Result<Anthropic.Message>> {
 	const accumulator = createAccumulator(model)
 	return consumeSse(body, (event) => applyResponseEvent(accumulator, event)).then((result) =>
 		result.ok ? toAnthropicResponse(accumulator) : result,
 	)
 }
-
-export { citation, usage }

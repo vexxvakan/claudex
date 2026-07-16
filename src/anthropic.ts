@@ -1,5 +1,6 @@
+import type Anthropic from '@anthropic-ai/sdk'
+
 import { type Result, fail, ok } from './result.ts'
-import type { AnthropicRequest } from './protocol.ts'
 
 interface RecordValue {
 	readonly [key: string]: unknown
@@ -9,7 +10,7 @@ function isRecord(value: unknown): value is RecordValue {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function parseAnthropicRequest(value: unknown): Result<AnthropicRequest> {
+export function parseAnthropicRequest(value: unknown): Result<Anthropic.MessageCreateParams> {
 	if (!isRecord(value)) {
 		return fail('request body must be a JSON object', 400)
 	}
@@ -29,5 +30,5 @@ export function parseAnthropicRequest(value: unknown): Result<AnthropicRequest> 
 	if (value.stream !== undefined && typeof value.stream !== 'boolean') {
 		return fail('stream must be a boolean', 400)
 	}
-	return ok(value as unknown as AnthropicRequest)
+	return ok(value as unknown as Anthropic.MessageCreateParams)
 }

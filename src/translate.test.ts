@@ -87,7 +87,7 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 		})
 
-		expect(translated.input[0]).toEqual({
+		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
 			content: [{ annotations: [], text: 'Previous answer.', type: 'output_text' }],
 			id: expect.any(String),
 			role: 'assistant',
@@ -104,7 +104,7 @@ describe('Anthropic request translation', () => {
 			output_config: { effort: 'max' },
 		}
 		const translated = translate(request)
-		expect(translated.reasoning.effort).toBe('xhigh')
+		expect(translated.reasoning?.effort).toBe('xhigh')
 	})
 
 	test('maps adaptive and disabled thinking modes', () => {
@@ -120,8 +120,8 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 			thinking: { type: 'disabled' },
 		})
-		expect(adaptive.reasoning.effort).toBe('medium')
-		expect(disabled.reasoning.effort).toBe('none')
+		expect(adaptive.reasoning?.effort).toBe('medium')
+		expect(disabled.reasoning?.effort).toBe('none')
 	})
 
 	test('preserves the Claude Code xhigh effort extension', () => {
@@ -131,7 +131,7 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 			output_config: { effort: 'xhigh' },
 		})
-		expect(translated.reasoning.effort).toBe('xhigh')
+		expect(translated.reasoning?.effort).toBe('xhigh')
 	})
 
 	test('maps gateway picker aliases to Codex model ids', () => {
@@ -170,7 +170,7 @@ describe('Anthropic request translation', () => {
 			],
 			model: 'gpt-5.6-luna',
 		})
-		expect(translated.input[0]).toEqual({
+		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
 			content: [
 				{ detail: 'auto', image_url: 'https://example.test/image.png', type: 'input_image' },
 			],
@@ -219,7 +219,7 @@ describe('Anthropic request translation', () => {
 			},
 		})
 
-		expect(translated.input[0]).toEqual({
+		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
 			content: [
 				{
 					file_data: 'data:text/plain;base64,U0dWc2JHOD0=',
@@ -308,8 +308,11 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 		})
 
-		expect(translated.input[0]).toEqual(reasoning)
-		expect(translated.input[1]).toMatchObject({ role: 'assistant', type: 'message' })
+		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual(reasoning)
+		expect(Array.isArray(translated.input) ? translated.input[1] : undefined).toMatchObject({
+			role: 'assistant',
+			type: 'message',
+		})
 	})
 
 	test('returns stable path-aware capability errors for unsupported semantics', () => {

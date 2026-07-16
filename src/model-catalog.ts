@@ -64,11 +64,10 @@ export function withoutContextSuffix(model: string): string {
 
 const upstreamModels = new Map<string, string>()
 for (const model of gatewayModels) {
-	upstreamModels.set(model.id, model.upstreamId)
 	upstreamModels.set(withoutContextSuffix(model.id), model.upstreamId)
 }
 
 export function resolveModel(model: string): string {
 	const normalizedModel = withoutContextSuffix(model)
-	return upstreamModels.get(model) ?? upstreamModels.get(normalizedModel) ?? normalizedModel
+	return upstreamModels.get(normalizedModel) ?? normalizedModel
 }

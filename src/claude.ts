@@ -73,17 +73,6 @@ function readCredential(): Promise<Result<ClaudeCredential>> {
 		.catch((error: unknown) => fail('Unable to read Claude subscription credentials', 502, error))
 }
 
-function requestParams(body: string): Result<Anthropic.MessageCreateParams> {
-	try {
-		const value = JSON.parse(body) as unknown
-		return isRecord(value)
-			? ok(value as unknown as Anthropic.MessageCreateParams)
-			: fail('Anthropic request body must be an object', 400)
-	} catch (error: unknown) {
-		return fail('Anthropic request body is not valid JSON', 400, error)
-	}
-}
-
 function normalizeModel(params: Anthropic.MessageCreateParams): Anthropic.MessageCreateParams {
 	const model = nativeModelAliases[params.model]
 	return model === undefined ? params : { ...params, model }
@@ -105,20 +94,21 @@ function defaultHeaders(incoming: Headers, credential: ClaudeCredential): Record
 }
 
 export interface ClaudeClient {
-	readonly createMessage: (body: string, incoming: Headers) => Promise<Result<Response>>
+	readonly createMessage: (
+		params: Anthropic.MessageCreateParams,
+		incoming: Headers,
+	) => Promise<Result<Response>>
 }
 
 export function createClaudeClient(fetcher: ClaudeFetcher = fetch): ClaudeClient {
-	const createMessage = (body: string, incoming: Headers): Promise<Result<Response>> =>
+	const createMessage = (
+		params: Anthropic.MessageCreateParams,
+		incoming: Headers,
+	): Promise<Result<Response>> =>
 		readCredential().then((credential) => {
 			if (!credential.ok) {
 				return credential
 			}
-			const params = requestParams(body)
-			if (!params.ok) {
-				return params
-			}
-			const normalizedParams = normalizeModel(params.value)
 			const client = new Anthropic({
 				...credential.value,
 				baseURL: baseURL(),
@@ -127,7 +117,7 @@ export function createClaudeClient(fetcher: ClaudeFetcher = fetch): ClaudeClient
 				maxRetries: 0,
 			})
 			return client.messages
-				.create(normalizedParams)
+				.create(normalizeModel(params))
 				.asResponse()
 				.then(ok)
 				.catch((error: unknown) => fail('Anthropic request failed', 502, error))

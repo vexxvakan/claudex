@@ -2,14 +2,6 @@ import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
 import { resolveModel } from './model-catalog.ts'
-import type {
-	AnthropicMessage,
-	AnthropicRequest,
-	ResponsesInputItem,
-	ResponsesRequest,
-	ResponsesTool,
-	ResponsesToolChoice,
-} from './protocol.ts'
 import { type Result, fail, ok } from './result.ts'
 
 const SIGNATURE_PREFIX = 'claudex:v1:'
@@ -187,9 +179,9 @@ function assistantMessage(
 }
 
 function messageItems(
-	message: AnthropicMessage,
+	message: Anthropic.MessageParam,
 	messageIndex: number,
-): Result<ResponsesInputItem[]> {
+): Result<OpenAI.Responses.ResponseInputItem[]> {
 	const path = `messages[${messageIndex}]`
 	if (message.role === 'system') return ok([])
 	if (typeof message.content === 'string') {
@@ -199,7 +191,7 @@ function messageItems(
 				: { content: [inputText(message.content)], role: message.role, type: 'message' },
 		])
 	}
-	const items: ResponsesInputItem[] = []
+	const items: OpenAI.Responses.ResponseInputItem[] = []
 	const input: OpenAI.Responses.ResponseInputContent[] = []
 	const output: OpenAI.Responses.ResponseOutputMessage['content'] = []
 	const flush = (): void => {
@@ -289,7 +281,7 @@ function messageItems(
 	return ok(items)
 }
 
-function systemText(request: AnthropicRequest): Result<string> {
+function systemText(request: Anthropic.MessageCreateParams): Result<string> {
 	const parts: string[] = []
 	if (typeof request.system === 'string') {
 		parts.push(request.system)
@@ -321,9 +313,11 @@ function systemText(request: AnthropicRequest): Result<string> {
 }
 
 function reasoningEffort(
-	request: AnthropicRequest,
+	request: Anthropic.MessageCreateParams,
 	options: TranslationOptions,
-): Result<ResponsesRequest['reasoning']['effort']> {
+): Result<
+	NonNullable<NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming['reasoning']>['effort']>
+> {
 	const explicit = options.reasoningOverride
 	if (explicit !== undefined) return ok(explicit === 'max' ? 'xhigh' : explicit)
 	if (request.output_config?.effort !== undefined && request.output_config.effort !== null) {
@@ -349,7 +343,7 @@ function caller(
 	return [...mapped]
 }
 
-function responseTool(tool: Anthropic.ToolUnion, index: number): Result<ResponsesTool> {
+function responseTool(tool: Anthropic.ToolUnion, index: number): Result<OpenAI.Responses.Tool> {
 	const path = `tools[${index}]`
 	if (hasCacheControl(tool)) {
 		return unsupported(`${path}.cache_control`, 'prompt cache breakpoints')
@@ -407,7 +401,9 @@ function responseTool(tool: Anthropic.ToolUnion, index: number): Result<Response
 	}
 }
 
-function toolChoice(request: AnthropicRequest): Result<ResponsesToolChoice> {
+function toolChoice(
+	request: Anthropic.MessageCreateParams,
+): Result<NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming['tool_choice']>> {
 	const choice = request.tool_choice
 	if (choice === undefined || choice.type === 'auto') return ok('auto')
 	if (choice.type === 'none') return ok('none')
@@ -424,7 +420,7 @@ function toolChoice(request: AnthropicRequest): Result<ResponsesToolChoice> {
 	return ok({ name: choice.name, type: 'function' })
 }
 
-function validateRequestCapabilities(request: AnthropicRequest): Result<void> {
+function validateRequestCapabilities(request: Anthropic.MessageCreateParams): Result<void> {
 	if (request.temperature !== undefined) return unsupported('temperature', 'sampling temperature')
 	if (request.top_p !== undefined) return unsupported('top_p', 'nucleus sampling')
 	if (request.top_k !== undefined) return unsupported('top_k', 'top-k sampling')
@@ -450,23 +446,23 @@ function validateRequestCapabilities(request: AnthropicRequest): Result<void> {
 }
 
 export function toResponsesRequest(
-	request: AnthropicRequest,
+	request: Anthropic.MessageCreateParams,
 	options: TranslationOptions = {},
-): Result<ResponsesRequest> {
+): Result<OpenAI.Responses.ResponseCreateParamsStreaming> {
 	const capabilities = validateRequestCapabilities(request)
 	if (!capabilities.ok) return capabilities
 	const instructions = systemText(request)
 	if (!instructions.ok) return instructions
 	const effort = reasoningEffort(request, options)
 	if (!effort.ok) return effort
-	const input: ResponsesInputItem[] = []
+	const input: OpenAI.Responses.ResponseInputItem[] = []
 	for (const [index, message] of request.messages.entries()) {
 		const items = messageItems(message, index)
 		if (!items.ok) return items
 		input.push(...items.value)
 	}
 	if (input.length === 0) return fail('messages: contains no model input', 400)
-	const tools: ResponsesTool[] = []
+	const tools: OpenAI.Responses.Tool[] = []
 	for (const [index, sourceTool] of (request.tools ?? []).entries()) {
 		const tool = responseTool(sourceTool, index)
 		if (!tool.ok) return tool
@@ -479,7 +475,7 @@ export function toResponsesRequest(
 			? options.modelOverride
 			: request.model
 	const format = request.output_config?.format
-	const translated: ResponsesRequest = {
+	const translated: OpenAI.Responses.ResponseCreateParamsStreaming = {
 		include: ['reasoning.encrypted_content', 'web_search_call.action.sources'],
 		input,
 		instructions: instructions.value,

@@ -1,10 +1,11 @@
 import { unlink } from 'node:fs/promises'
 
+import type Anthropic from '@anthropic-ai/sdk'
 import { expect, test } from 'bun:test'
+import type OpenAI from 'openai'
 
 import { createClaudeClient } from './claude.ts'
 import { createCodexClient } from './auth.ts'
-import type { ResponsesRequest } from './protocol.ts'
 
 interface CapturedRequest {
 	readonly body: string
@@ -25,7 +26,7 @@ function captureResponse(captured: { value?: CapturedRequest }) {
 	}
 }
 
-const codexRequest: ResponsesRequest = {
+const codexRequest: OpenAI.Responses.ResponseCreateParamsStreaming = {
 	include: [],
 	input: [{ content: [{ text: 'Hello', type: 'input_text' }], role: 'user' }],
 	instructions: '',
@@ -67,14 +68,14 @@ test('Anthropic SDK preserves the Messages request and OAuth headers', async () 
 	Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN = 'claude-token'
 	const captured: { value?: CapturedRequest } = {}
 	try {
-		const body = JSON.stringify({
+		const params: Anthropic.MessageCreateParams = {
 			max_tokens: 64,
 			messages: [{ content: 'Hello', role: 'user' }],
 			model: 'haiku',
 			stream: true,
-		})
+		}
 		const result = await createClaudeClient(captureResponse(captured)).createMessage(
-			body,
+			params,
 			new Headers({ 'anthropic-beta': 'context-1m', 'anthropic-version': '2023-06-01' }),
 		)
 		expect(result.ok).toBe(true)
