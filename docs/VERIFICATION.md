@@ -129,3 +129,10 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
   `low`, `medium`, `high`, `xhigh`, and `max` effort. A native `haiku` TTY returned
   `NATIVE_CLAUDE_OK` through the Anthropic SDK after alias normalization and transport
   header cleanup. Both Claude and GPT routes remain available.
+- The current build emitted a deterministic `claudex:<sha256>` `prompt_cache_key` for
+  the resolved model, translated instructions, and translated tools. Two real GPT
+  route requests with a 2,814-token stable prefix returned HTTP `200`; the first
+  reported `cache_read_input_tokens: 0`, and the second reported
+  `cache_read_input_tokens: 1,792` with a different user turn. This proves the private
+  Codex route accepted and reused the active prompt cache. Small prompts returned zero
+  cached tokens, so the live proof used a prefix above the cacheable threshold.

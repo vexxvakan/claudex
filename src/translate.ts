@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
@@ -58,6 +60,16 @@ function inputText(text: string): OpenAI.Responses.ResponseInputText {
 
 function outputText(text: string): OpenAI.Responses.ResponseOutputText {
 	return { annotations: [], text, type: 'output_text' }
+}
+
+function promptCacheKey(
+	model: string,
+	instructions: string,
+	tools: readonly OpenAI.Responses.Tool[],
+): string {
+	return `claudex:${createHash('sha256')
+		.update(JSON.stringify({ instructions, model, tools }))
+		.digest('hex')}`
 }
 
 function imageInput(
@@ -287,9 +299,6 @@ function systemText(request: Anthropic.MessageCreateParams): Result<string> {
 		parts.push(request.system)
 	} else if (request.system !== undefined) {
 		for (const [index, block] of request.system.entries()) {
-			if (hasCacheControl(block)) {
-				return unsupported(`system[${index}].cache_control`, 'prompt cache breakpoints')
-			}
 			if (block.citations !== undefined && block.citations !== null) {
 				return unsupported(`system[${index}].citations`, 'system text citations')
 			}
@@ -427,9 +436,6 @@ function validateRequestCapabilities(request: Anthropic.MessageCreateParams): Re
 	if (request.stop_sequences !== undefined && request.stop_sequences.length > 0) {
 		return unsupported('stop_sequences', 'custom stop sequences')
 	}
-	if (request.metadata?.user_id !== undefined && request.metadata.user_id !== null) {
-		return unsupported('metadata.user_id', 'request user metadata')
-	}
 	if (request.cache_control !== undefined && request.cache_control !== null) {
 		return unsupported('cache_control', 'prompt cache control')
 	}
@@ -486,6 +492,7 @@ export function toResponsesRequest(
 			request.tool_choice.disable_parallel_tool_use !== true,
 		reasoning: { effort: effort.value, summary: 'concise' },
 		...(request.service_tier === 'standard_only' ? { service_tier: 'default' as const } : {}),
+		prompt_cache_key: promptCacheKey(resolveModel(requestedModel), instructions.value, tools),
 		store: false,
 		stream: true,
 		...(format === undefined || format === null

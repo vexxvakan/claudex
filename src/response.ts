@@ -32,6 +32,8 @@ export interface ResponseAccumulator {
 	textIndex: number
 	refusalIndex: number
 	reasoningIndex: number
+	cacheReadInputTokens: number | null
+	cacheWriteInputTokens: number | null
 	inputTokens: number
 	outputTokens: number
 	status: OpenAI.Responses.ResponseStatus
@@ -39,11 +41,16 @@ export interface ResponseAccumulator {
 	error: string | undefined
 }
 
-export function usage(inputTokens: number, outputTokens: number): Anthropic.Usage {
+export function usage(
+	inputTokens: number,
+	outputTokens: number,
+	cacheReadInputTokens: number | null = null,
+	cacheWriteInputTokens: number | null = null,
+): Anthropic.Usage {
 	return {
 		cache_creation: null,
-		cache_creation_input_tokens: null,
-		cache_read_input_tokens: null,
+		cache_creation_input_tokens: cacheWriteInputTokens,
+		cache_read_input_tokens: cacheReadInputTokens,
 		inference_geo: null,
 		input_tokens: inputTokens,
 		output_tokens: outputTokens,
@@ -69,6 +76,8 @@ export function createAccumulator(model: string): ResponseAccumulator {
 		outputTokens: 0,
 		reasoning: undefined,
 		reasoningIndex: Number.POSITIVE_INFINITY,
+		cacheReadInputTokens: null,
+		cacheWriteInputTokens: null,
 		reasoningText: '',
 		refusal: '',
 		refusalIndex: Number.POSITIVE_INFINITY,
@@ -261,6 +270,10 @@ function applyTerminal(
 	accumulator.incompleteReason = response.incomplete_details?.reason
 	accumulator.inputTokens = response.usage?.input_tokens ?? accumulator.inputTokens
 	accumulator.outputTokens = response.usage?.output_tokens ?? accumulator.outputTokens
+	accumulator.cacheReadInputTokens =
+		response.usage?.input_tokens_details?.cached_tokens ?? accumulator.cacheReadInputTokens
+	accumulator.cacheWriteInputTokens =
+		response.usage?.input_tokens_details?.cache_write_tokens ?? accumulator.cacheWriteInputTokens
 	if (response.error !== undefined && response.error !== null) {
 		accumulator.error = response.error.message
 	}
@@ -464,7 +477,12 @@ export function toAnthropicResponse(accumulator: ResponseAccumulator): Result<An
 		stop_reason: stopReason,
 		stop_sequence: null,
 		type: 'message',
-		usage: usage(accumulator.inputTokens, accumulator.outputTokens),
+		usage: usage(
+			accumulator.inputTokens,
+			accumulator.outputTokens,
+			accumulator.cacheReadInputTokens,
+			accumulator.cacheWriteInputTokens,
+		),
 	})
 }
 

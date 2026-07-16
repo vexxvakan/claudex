@@ -160,8 +160,8 @@ function complete(
 		},
 		type: 'message_delta',
 		usage: {
-			cache_creation_input_tokens: null,
-			cache_read_input_tokens: null,
+			cache_creation_input_tokens: response.value.usage.cache_creation_input_tokens,
+			cache_read_input_tokens: response.value.usage.cache_read_input_tokens,
 			input_tokens: response.value.usage.input_tokens,
 			output_tokens: response.value.usage.output_tokens,
 			output_tokens_details: null,

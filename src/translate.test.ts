@@ -107,6 +107,52 @@ describe('Anthropic request translation', () => {
 		expect(translated.reasoning?.effort).toBe('xhigh')
 	})
 
+	test('accepts Claude Code user metadata without forwarding it to Codex', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [{ content: 'Restarted session.', role: 'user' }],
+			metadata: { user_id: 'claude-code-user' },
+			model: 'gpt-5.6-luna',
+		})
+
+		expect(translated).not.toHaveProperty('metadata')
+	})
+
+	test('ignores system cache breakpoints without changing instructions', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [{ content: 'Restarted session.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			system: [
+				{ text: 'Cached setup.', type: 'text' },
+				{ cache_control: { type: 'ephemeral' }, text: 'Cached instructions.', type: 'text' },
+			],
+		})
+
+		expect(translated.instructions).toBe('Cached setup.\n\nCached instructions.')
+	})
+
+	test('uses a stable cache key for the same model, instructions, and tools', () => {
+		const request = {
+			max_tokens: 128,
+			messages: [{ content: 'Restarted session.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+			system: 'Stable setup.',
+			tools: [
+				{
+					description: 'Return weather.',
+					input_schema: { properties: { city: { type: 'string' } }, type: 'object' },
+					name: 'get_weather',
+				},
+			],
+		}
+		const first = translate(request)
+		const second = translate(request)
+
+		expect(first.prompt_cache_key).toBe(second.prompt_cache_key)
+		expect(first.prompt_cache_key).toMatch(/^claudex:[0-9a-f]{64}$/)
+	})
+
 	test('maps adaptive and disabled thinking modes', () => {
 		const adaptive = translate({
 			max_tokens: 512,

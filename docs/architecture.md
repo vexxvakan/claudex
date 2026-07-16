@@ -40,12 +40,17 @@
 - Proven request mappings include text, images, PDF/plain-text files, structured JSON
   output, mid-conversation system instructions, generic and deferred function tools,
   current web search, server tool search, tool-choice controls, and parallel-tool
-  controls.
+  controls. Requests also set a deterministic `prompt_cache_key` for the resolved
+  model, translated instructions, and translated tool definitions so Codex can
+  reuse the stable prompt prefix across conversation turns.
 - Unsupported or observably lossy Anthropic semantics return HTTP 400 with an
   Anthropic `invalid_request_error` whose message starts with the SDK-shaped field
-  path. Sampling controls, custom stop sequences, provider cache controls, metadata,
-  inference geography, unsupported hosted tools, and untranslatable content variants
-  are never silently dropped.
+  path. Sampling controls, custom stop sequences, provider cache controls, inference
+  geography, unsupported hosted tools, and untranslatable content variants are never
+  silently dropped. Claude Code's `metadata.user_id` and system cache breakpoints are
+  accepted at the Anthropic boundary and omitted because this Codex route does not
+  support their Anthropic representations; Codex caching is requested separately
+  with the deterministic request key.
 
 ## Backend limits
 
@@ -59,7 +64,9 @@
   the live Codex backend rejects the public Responses `max_output_tokens` field.
 - The backend accepts current web search and server tool search, but rejects code
   interpreter, shell/local shell, apply patch, explicit prompt cache controls,
-  metadata, sampling controls, and several public Responses request fields.
+  metadata, sampling controls, and several public Responses request fields. The
+  adapter omits Claude Code's `metadata.user_id` and Anthropic cache breakpoints,
+  while sending Codex's `prompt_cache_key`.
 - Anthropic document citation configuration, typed tool errors, search-result input,
   tool references in generic function output, and provider-specific execution-result
   blocks have no observably equivalent Codex contract and therefore fail explicitly.
