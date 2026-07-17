@@ -136,3 +136,24 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
   `cache_read_input_tokens: 1,792` with a different user turn. This proves the private
   Codex route accepted and reused the active prompt cache. Small prompts returned zero
   cached tokens, so the live proof used a prefix above the cacheable threshold.
+
+### 2026-07-17
+
+- A native `haiku` request reproduced HTTP `502`; a direct redacted SDK probe identified
+  the upstream cause as HTTP `401` from an expired Claude OAuth access token. After
+  adding refresh and restarting the dev server, the same native route returned HTTP
+  `200`, model `claude-haiku-4-5-20251001`, and exact text `NATIVE_REFRESH_OK`.
+  The persisted access- and refresh-token expiries were both in the future, and no
+  credential values were recorded.
+- A real `autoclaude -p` turn invoked the Agent tool with a native Claude subagent and
+  returned exact text `CLAUDE_SUBAGENT_REFRESH_OK`, proving the repaired credential
+  lifecycle works through Claude Code's subagent orchestration rather than only a
+  direct Messages request.
+- Startup discovered both OAuth client IDs from the installed Claude Code `2.1.211`
+  executable and Codex `0.144.4` launcher/native package in 2.16 seconds, then wrote
+  an IDs-only `$HOME/.claudex/config.json` with mode `0600`. No identifier value was
+  recorded in this verification log.
+- The restarted server returned exact text `CONFIG_DISCOVERY_NATIVE_OK` through native
+  `haiku` and `CONFIG_DISCOVERY_CODEX_OK` through `anthropic-gpt-5.6-sol`. A real
+  `autoclaude -p` request through the restarted server returned exact text
+  `CLAUDEX_DISCOVERY_CLI_OK`.

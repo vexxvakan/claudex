@@ -1,8 +1,11 @@
+import { chmod, rename, unlink } from 'node:fs/promises'
+
 import Anthropic from '@anthropic-ai/sdk'
 
 import { type Result, fail, ok } from './result.ts'
 
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
+const DEFAULT_REFRESH_ENDPOINT = 'https://platform.claude.com/v1/oauth/token'
 const OAUTH_BETA = 'oauth-2025-04-20'
 
 const nativeModelAliases: Readonly<Record<string, Anthropic.Model>> = {
@@ -15,6 +18,23 @@ const nativeModelAliases: Readonly<Record<string, Anthropic.Model>> = {
 type ClaudeCredential =
 	| { readonly apiKey: string; readonly authToken?: never }
 	| { readonly authToken: string; readonly apiKey?: never }
+
+interface CredentialFile {
+	readonly claudeAiOauth?: Readonly<Record<string, unknown>>
+	readonly [key: string]: unknown
+}
+
+type LoadedCredential =
+	| { readonly credential: ClaudeCredential; readonly source: 'environment' }
+	| {
+			readonly credential: ClaudeCredential
+			readonly expiresAt?: number
+			readonly path: string
+			readonly raw: CredentialFile
+			readonly refreshToken?: string
+			readonly refreshTokenExpiresAt?: number
+			readonly source: 'file'
+	  }
 
 export type ClaudeFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -58,19 +78,136 @@ function parseOAuthFile(value: unknown): Result<ClaudeCredential> {
 	return ok({ authToken: accessToken })
 }
 
-function readCredential(): Promise<Result<ClaudeCredential>> {
+function readCredential(): Promise<Result<LoadedCredential>> {
 	const apiKey = Bun.env.CLAUDEX_ANTHROPIC_API_KEY
 	if (apiKey !== undefined && apiKey.length > 0) {
-		return Promise.resolve(ok({ apiKey }))
+		return Promise.resolve(ok({ credential: { apiKey }, source: 'environment' }))
 	}
 	const accessToken = Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN
 	if (accessToken !== undefined && accessToken.length > 0) {
-		return Promise.resolve(ok({ authToken: accessToken }))
+		return Promise.resolve(ok({ credential: { authToken: accessToken }, source: 'environment' }))
 	}
-	return Bun.file(credentialsPath())
+	const path = credentialsPath()
+	return Bun.file(path)
 		.json()
-		.then((value: unknown) => parseOAuthFile(value))
+		.then((value: unknown): Result<LoadedCredential> => {
+			const credential = parseOAuthFile(value)
+			if (!credential.ok) return credential
+			if (!isRecord(value) || !isRecord(value.claudeAiOauth)) {
+				return fail('Claude subscription credentials are invalid', 502)
+			}
+			const refreshToken = value.claudeAiOauth.refreshToken
+			const expiresAt = value.claudeAiOauth.expiresAt
+			const refreshTokenExpiresAt = value.claudeAiOauth.refreshTokenExpiresAt
+			return ok({
+				credential: credential.value,
+				path,
+				raw: value,
+				...(typeof expiresAt === 'number' ? { expiresAt } : {}),
+				...(typeof refreshToken === 'string' && refreshToken.length > 0 ? { refreshToken } : {}),
+				...(typeof refreshTokenExpiresAt === 'number' ? { refreshTokenExpiresAt } : {}),
+				source: 'file',
+			})
+		})
 		.catch((error: unknown) => fail('Unable to read Claude subscription credentials', 502, error))
+}
+
+function expiresSoon(credential: LoadedCredential): boolean {
+	return (
+		credential.source === 'file' &&
+		credential.expiresAt !== undefined &&
+		credential.expiresAt <= Date.now() + 60_000
+	)
+}
+
+function persistCredential(path: string, value: CredentialFile): Promise<Result<void>> {
+	const tempPath = `${path}.${process.pid}.tmp`
+	return Bun.write(tempPath, `${JSON.stringify(value)}\n`)
+		.then(() => chmod(tempPath, 0o660))
+		.then(() => rename(tempPath, path))
+		.then(() => ok(undefined))
+		.catch((error: unknown) =>
+			unlink(tempPath)
+				.catch(() => undefined)
+				.then(() => fail('Unable to persist refreshed Claude credentials', 500, error)),
+		)
+}
+
+function refreshCredential(
+	loaded: LoadedCredential,
+	clientId: string,
+	fetcher: ClaudeFetcher,
+): Promise<Result<LoadedCredential>> {
+	if (loaded.source !== 'file' || loaded.refreshToken === undefined) {
+		return Promise.resolve(
+			fail('Claude access token is expired and no refresh token is available', 502),
+		)
+	}
+	const currentRefreshToken = loaded.refreshToken
+	if (loaded.refreshTokenExpiresAt !== undefined && loaded.refreshTokenExpiresAt <= Date.now()) {
+		return Promise.resolve(fail('Claude refresh token is expired; re-authenticate', 502))
+	}
+	const endpoint = Bun.env.CLAUDEX_ANTHROPIC_REFRESH_TOKEN_URL_OVERRIDE
+	return fetcher(
+		endpoint === undefined || endpoint.length === 0 ? DEFAULT_REFRESH_ENDPOINT : endpoint,
+		{
+			body: JSON.stringify({
+				client_id: clientId,
+				grant_type: 'refresh_token',
+				refresh_token: currentRefreshToken,
+			}),
+			headers: { accept: 'application/json', 'content-type': 'application/json' },
+			method: 'POST',
+		},
+	)
+		.then((response) => {
+			if (!response.ok) {
+				return fail(`Claude token refresh failed with HTTP ${response.status}`, 502)
+			}
+			return response.json().then((value: unknown): Promise<Result<LoadedCredential>> => {
+				if (
+					!isRecord(value) ||
+					typeof value.access_token !== 'string' ||
+					value.access_token.length === 0
+				) {
+					return Promise.resolve(fail('Claude token refresh returned no access token', 502))
+				}
+				const accessToken = value.access_token
+				const refreshToken =
+					typeof value.refresh_token === 'string' && value.refresh_token.length > 0
+						? value.refresh_token
+						: currentRefreshToken
+				const now = Date.now()
+				const expiresAt =
+					typeof value.expires_in === 'number' ? now + value.expires_in * 1000 : loaded.expiresAt
+				const refreshTokenExpiresAt =
+					typeof value.refresh_token_expires_in === 'number'
+						? now + value.refresh_token_expires_in * 1000
+						: loaded.refreshTokenExpiresAt
+				const nextOAuth = {
+					...loaded.raw.claudeAiOauth,
+					accessToken,
+					refreshToken,
+					...(expiresAt === undefined ? {} : { expiresAt }),
+					...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
+				}
+				const nextRaw: CredentialFile = { ...loaded.raw, claudeAiOauth: nextOAuth }
+				return persistCredential(loaded.path, nextRaw).then((persisted) =>
+					persisted.ok
+						? ok({
+								credential: { authToken: accessToken },
+								path: loaded.path,
+								raw: nextRaw,
+								refreshToken,
+								...(expiresAt === undefined ? {} : { expiresAt }),
+								...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
+								source: 'file',
+							})
+						: persisted,
+				)
+			})
+		})
+		.catch((error: unknown) => fail('Claude token refresh request failed', 502, error))
 }
 
 function normalizeModel(params: Anthropic.MessageCreateParams): Anthropic.MessageCreateParams {
@@ -100,27 +237,63 @@ export interface ClaudeClient {
 	) => Promise<Result<Response>>
 }
 
-export function createClaudeClient(fetcher: ClaudeFetcher = fetch): ClaudeClient {
+export function createClaudeClient(clientId: string, fetcher: ClaudeFetcher = fetch): ClaudeClient {
+	let refreshPromise: Promise<Result<LoadedCredential>> | undefined
+	const refreshOnce = (loaded: LoadedCredential): Promise<Result<LoadedCredential>> => {
+		if (refreshPromise !== undefined) return refreshPromise
+		refreshPromise = refreshCredential(loaded, clientId, fetcher).finally(() => {
+			refreshPromise = undefined
+		})
+		return refreshPromise
+	}
+	const errorStatus = (error: unknown): number | undefined =>
+		isRecord(error) && typeof error.status === 'number' ? error.status : undefined
+	const requestFailure = (error: unknown): Result<never> => {
+		const status = errorStatus(error)
+		return fail(
+			status === undefined
+				? 'Anthropic request failed'
+				: `Anthropic request failed with HTTP ${status}`,
+			502,
+			error,
+		)
+	}
+	const send = (
+		loaded: LoadedCredential,
+		params: Anthropic.MessageCreateParams,
+		incoming: Headers,
+	): Promise<Response> => {
+		const client = new Anthropic({
+			...loaded.credential,
+			baseURL: baseURL(),
+			defaultHeaders: defaultHeaders(incoming, loaded.credential),
+			fetch: fetcher,
+			maxRetries: 0,
+		})
+		return client.messages.create(normalizeModel(params)).asResponse()
+	}
 	const createMessage = (
 		params: Anthropic.MessageCreateParams,
 		incoming: Headers,
 	): Promise<Result<Response>> =>
-		readCredential().then((credential) => {
-			if (!credential.ok) {
-				return credential
-			}
-			const client = new Anthropic({
-				...credential.value,
-				baseURL: baseURL(),
-				defaultHeaders: defaultHeaders(incoming, credential.value),
-				fetch: fetcher,
-				maxRetries: 0,
+		readCredential().then((loaded) => {
+			if (!loaded.ok) return loaded
+			const refreshFirst = expiresSoon(loaded.value)
+			const current = refreshFirst ? refreshOnce(loaded.value) : Promise.resolve(ok(loaded.value))
+			return current.then((credential) => {
+				if (!credential.ok) return credential
+				return send(credential.value, params, incoming)
+					.then(ok)
+					.catch((error: unknown) => {
+						if (refreshFirst || errorStatus(error) !== 401 || credential.value.source !== 'file') {
+							return requestFailure(error)
+						}
+						return refreshOnce(credential.value).then((refreshed) => {
+							if (!refreshed.ok) return refreshed
+							return send(refreshed.value, params, incoming).then(ok).catch(requestFailure)
+						})
+					})
 			})
-			return client.messages
-				.create(normalizeModel(params))
-				.asResponse()
-				.then(ok)
-				.catch((error: unknown) => fail('Anthropic request failed', 502, error))
 		})
 	return { createMessage }
 }

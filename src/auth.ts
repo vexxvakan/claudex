@@ -5,7 +5,6 @@ import { type Result, fail, ok } from './result.ts'
 
 const DEFAULT_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 const DEFAULT_REFRESH_ENDPOINT = 'https://auth.openai.com/oauth/token'
-const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 
 interface AuthTokens {
 	readonly access_token?: unknown
@@ -95,7 +94,9 @@ function tokenExpiresSoon(token: string): boolean {
 		if (payload === undefined) {
 			return false
 		}
-		const decoded = atob(`${payload.replaceAll('-', '+').replaceAll('_', '/')}==`)
+		const normalized = payload.replaceAll('-', '+').replaceAll('_', '/')
+		const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')
+		const decoded = atob(padded)
 		const parsed = JSON.parse(decoded) as unknown
 		if (!isRecord(parsed) || typeof parsed.exp !== 'number') {
 			return false
@@ -106,7 +107,11 @@ function tokenExpiresSoon(token: string): boolean {
 	}
 }
 
-function refreshCredentials(loaded: LoadedAuth, fetcher: Fetcher): Promise<Result<LoadedAuth>> {
+function refreshCredentials(
+	loaded: LoadedAuth,
+	clientId: string,
+	fetcher: Fetcher,
+): Promise<Result<LoadedAuth>> {
 	const { refreshToken } = loaded.credentials
 	if (refreshToken === undefined) {
 		return Promise.resolve(
@@ -115,7 +120,7 @@ function refreshCredentials(loaded: LoadedAuth, fetcher: Fetcher): Promise<Resul
 	}
 	const refreshEndpoint = Bun.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE
 	const body = JSON.stringify({
-		client_id: CODEX_CLIENT_ID,
+		client_id: clientId,
 		grant_type: 'refresh_token',
 		refresh_token: refreshToken,
 	})
@@ -214,13 +219,13 @@ export interface CodexClient {
 	) => Promise<Result<Response>>
 }
 
-export function createCodexClient(fetcher: Fetcher = fetch): CodexClient {
+export function createCodexClient(clientId: string, fetcher: Fetcher = fetch): CodexClient {
 	let refreshPromise: Promise<Result<LoadedAuth>> | undefined
 	const refreshOnce = (loaded: LoadedAuth): Promise<Result<LoadedAuth>> => {
 		if (refreshPromise !== undefined) {
 			return refreshPromise
 		}
-		refreshPromise = refreshCredentials(loaded, fetcher).finally(() => {
+		refreshPromise = refreshCredentials(loaded, clientId, fetcher).finally(() => {
 			refreshPromise = undefined
 		})
 		return refreshPromise

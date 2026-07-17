@@ -13,6 +13,15 @@
   `$HOME/.codex/auth.json`, and uses the `tokens.access_token` and `tokens.account_id`
   fields. Refresh uses the current Codex OAuth endpoint and client ID when a token is
   expired or receives a 401.
+- Native Claude pass-through authentication is loaded from the configured Claude
+  credential file. Expired Claude OAuth access tokens are refreshed with the stored
+  refresh token before a request or once after an upstream 401, and rotated credentials
+  are persisted atomically.
+- Server startup discovers the public OAuth client IDs from the `claude` and `codex`
+  commands resolved on `PATH` and stores only those IDs in
+  `$HOME/.claudex/config.json`. A failed rediscovery uses the last valid saved value;
+  first startup fails when either ID cannot be discovered. No OAuth client ID is
+  compiled into Claudex.
 - Anthropic streaming follows the documented `message_start`, content block,
   `message_delta`, and `message_stop` sequence using the pinned Anthropic SDK event
   types. Tool calls stream as `tool_use` blocks with partial JSON deltas. Refusals,

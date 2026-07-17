@@ -1,9 +1,9 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
-import { type CodexClient, createCodexClient } from './auth.ts'
+import type { CodexClient } from './auth.ts'
 import { parseAnthropicRequest } from './anthropic.ts'
-import { type ClaudeClient, createClaudeClient } from './claude.ts'
+import type { ClaudeClient } from './claude.ts'
 import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
 import { collectAnthropicResponse } from './response.ts'
 import { type Result, fail, ok } from './result.ts'
@@ -11,11 +11,11 @@ import { createAnthropicStream } from './stream.ts'
 import { toResponsesRequest } from './translate.ts'
 
 interface ServerOptions {
+	readonly client: CodexClient
+	readonly claudeClient: ClaudeClient
 	readonly port?: number
 	readonly hostname?: string
 	readonly authToken?: string
-	readonly client?: CodexClient
-	readonly claudeClient?: ClaudeClient
 	readonly modelOverride?: string
 	readonly reasoningOverride?: 'low' | 'medium' | 'high' | 'max'
 }
@@ -224,10 +224,8 @@ function handleRequest(
 	return errorResponse('Method not allowed', 405)
 }
 
-export function createServer(options: ServerOptions = {}): Bun.Server<unknown> {
-	const client = options.client === undefined ? createCodexClient() : options.client
-	const claudeClient =
-		options.claudeClient === undefined ? createClaudeClient() : options.claudeClient
+export function createServer(options: ServerOptions): Bun.Server<unknown> {
+	const { claudeClient, client } = options
 	const port = options.port === undefined ? Number(Bun.env.PORT ?? '8787') : options.port
 	const hostname = options.hostname === undefined ? '127.0.0.1' : options.hostname
 	return Bun.serve({
