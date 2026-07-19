@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 
+import type { RuntimeLogLevel } from './log.ts'
 import { type Result, fail, ok } from './result.ts'
 import { isRecord } from './value.ts'
 
@@ -30,11 +31,17 @@ export interface AppServerProcess {
 	kill(signal?: number | NodeJS.Signals): void
 }
 
+export interface AppServerDiagnostic {
+	readonly level: RuntimeLogLevel
+	readonly message: string
+	readonly target: string
+}
+
 export interface AppServerOptions {
 	readonly executable?: string
 	readonly spawn?: (command: readonly string[]) => AppServerProcess
 	readonly onExit?: (code: number) => void
-	readonly onStderr?: (line: string) => void
+	readonly onStderr?: (diagnostic: AppServerDiagnostic) => void
 }
 
 export interface AppServerClient {
@@ -122,6 +129,48 @@ function defaultSpawn(command: readonly string[]): AppServerProcess {
 	}) as AppServerProcess
 }
 
+function redactDiagnostic(value: string): string {
+	const redacted = value
+		.replace(/\s+/g, ' ')
+		.replace(/"(?:\\.|[^"\\])*"/g, '"[redacted]"')
+		.replace(/'(?:\\.|[^'\\])*'/g, "'[redacted]'")
+		.replace(/https?:\/\/\S+/g, '[url]')
+		.replace(/(^|\s)\/(?:[^\s/]+\/)+[^\s]*/g, '$1[path]')
+		.replace(
+			/((?:authorization|api[_-]?key|cookie|token|secret|password)\s*[:=]\s*)(?:Bearer\s+)?\S+/gi,
+			'$1[redacted]',
+		)
+		.replace(/\b[A-Za-z0-9_-]{24,}(?:\.[A-Za-z0-9_-]{16,}){0,2}\b/g, '[redacted]')
+		.trim()
+	return redacted.length > 500 ? `${redacted.slice(0, 497)}...` : redacted
+}
+
+export function parseDiagnostic(line: string): AppServerDiagnostic {
+	const matched = line.match(
+		/^\d{4}-\d{2}-\d{2}T\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_.:-]+):\s*(.*)$/,
+	)
+	const severity = matched?.[1]
+	const target = matched?.[2]
+	const body = matched?.[3]
+	if (severity === undefined || target === undefined || body === undefined) {
+		return {
+			level: 'warning',
+			message: 'Codex emitted an unstructured stderr diagnostic',
+			target: 'unknown',
+		}
+	}
+	const error = body.lastIndexOf('error=')
+	const separator = body.lastIndexOf(': ')
+	const message = redactDiagnostic(
+		body.slice(error >= 0 ? error + 'error='.length : separator >= 0 ? separator + 2 : 0),
+	)
+	return {
+		level: severity === 'ERROR' ? 'error' : severity === 'WARN' ? 'warning' : 'info',
+		message: message.length > 0 ? message : 'Codex emitted an empty stderr diagnostic',
+		target,
+	}
+}
+
 function parseError(value: unknown): JsonRpcError | undefined {
 	if (!isRecord(value) || typeof value.code !== 'number' || typeof value.message !== 'string') {
 		return undefined
@@ -154,7 +203,7 @@ class Connection implements AppServerClient {
 		})
 		void this.#readStdout()
 		if (process.stderr instanceof ReadableStream) {
-			void this.#readLines(process.stderr, (line) => options.onStderr?.(line))
+			void this.#readLines(process.stderr, (line) => options.onStderr?.(parseDiagnostic(line)))
 		}
 	}
 
@@ -360,6 +409,10 @@ export async function startAppServer(
 		'plugins',
 		'--disable',
 		'remote_plugin',
+		'--disable',
+		'multi_agent',
+		'--disable',
+		'multi_agent_v2',
 	])
 	const client = new Connection(process, options)
 	try {

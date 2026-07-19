@@ -553,3 +553,20 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
   That aggregate is intentionally distinct from context occupancy. The current
   `tokenUsage.last` mapping and its focused two-completion test need no further code
   change.
+
+### 2026-07-19 Stderr diagnostics and subagent ownership
+
+- The hidden Codex router event was an error rejecting a full-history agent fork with
+  explicit `agent_type`, `model`, or `reasoning_effort`. Claudex now preserves parsed
+  stderr severity, target, and actionable text while redacting private values. Unknown
+  stderr formats remain content-free.
+- A compiled isolated server on port `8796` launched app-server with both `multi_agent`
+  and `multi_agent_v2` disabled; Codex feature introspection reported both as `false`.
+- Claude Code `2.1.215` emitted one client `Agent` call and a `task_started` event,
+  submitted the child as a distinct gateway request, returned exact text
+  `CLAUDE_CLIENT_SUBAGENT_COMPILED_OK`, then resumed the parent and returned exact text
+  `CLAUDE_CLIENT_HARNESS_COMPILED_OK`. The runtime trace contained the parent
+  `codex.tool.suspend` and `codex.tool.resume`, with no Codex-owned agent call.
+- The temporary Claude task and compiled server were removed, and port `8796` closed.
+  Formatting, typecheck, lint, 72 tests with 259 assertions, compiled build, and
+  `git diff --check` passed.

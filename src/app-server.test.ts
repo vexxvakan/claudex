@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test'
 
-import { type AppServerProcess, resolveCodexExecutable, startAppServer } from './app-server.ts'
+import {
+	type AppServerProcess,
+	parseDiagnostic,
+	resolveCodexExecutable,
+	startAppServer,
+} from './app-server.ts'
 
 class FakeProcess implements AppServerProcess {
 	readonly #output = new TransformStream<Uint8Array, Uint8Array>()
@@ -66,6 +71,42 @@ test('resolves the native executable from the pinned Codex package', () => {
 	if (result.ok) expect(result.value).toContain('vendor/x86_64-unknown-linux-musl/bin/codex')
 })
 
+const forkError =
+	'Full-history forked agents inherit the parent agent type, model, and reasoning effort; omit agent_type, model, and reasoning_effort, or spawn without a full-history fork.'
+
+test.each([
+	[
+		`2026-07-19T09:35:49.776Z ERROR codex_core::tools::router: request{input="private prompt"}: dispatch: error=${forkError}`,
+		{ level: 'error', message: forkError, target: 'codex_core::tools::router' },
+	],
+	[
+		'2026-07-19T09:35:49.964Z WARN codex_protocol::openai_models: request{token=private}: Model personality requested',
+		{
+			level: 'warning',
+			message: 'Model personality requested',
+			target: 'codex_protocol::openai_models',
+		},
+	],
+	[
+		'2026-07-19T09:35:50.000Z ERROR codex_core::tools::router: error=failed Authorization: Bearer private token=private at /root/private/file with "prompt"',
+		{
+			level: 'error',
+			message: 'failed Authorization: [redacted] token=[redacted] at [path] with "[redacted]"',
+			target: 'codex_core::tools::router',
+		},
+	],
+	[
+		'private prompt token=private',
+		{
+			level: 'warning',
+			message: 'Codex emitted an unstructured stderr diagnostic',
+			target: 'unknown',
+		},
+	],
+] as const)('returns safe Codex stderr details with their severity', (line, expected) => {
+	expect(parseDiagnostic(line)).toEqual(expected)
+})
+
 test('initializes experimental app-server and handles a suspended server request', async () => {
 	const process = new FakeProcess()
 	let spawnArguments: readonly string[] = []
@@ -87,6 +128,10 @@ test('initializes experimental app-server and handles a suspended server request
 			'plugins',
 			'--disable',
 			'remote_plugin',
+			'--disable',
+			'multi_agent',
+			'--disable',
+			'multi_agent_v2',
 		]),
 	)
 	expect(process.writes.slice(0, 3)).toEqual([

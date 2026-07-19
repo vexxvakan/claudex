@@ -605,7 +605,6 @@ export class CodexBridge {
 			features: {
 				apps: false,
 				code_mode: { enabled: specs.value.length > 0 },
-				multi_agent: false,
 				plugins: false,
 				remote_plugin: false,
 			},

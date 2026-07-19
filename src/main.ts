@@ -33,9 +33,8 @@ if (!loaded.ok) {
 			server?.stop(true)
 			process.exitCode = 1
 		},
-		onStderr: () => {
-			writeLog('codex.process.stderr', { message_present: true }, 'warning')
-		},
+		onStderr: ({ level, message, target }) =>
+			writeLog('codex.process.stderr', { message, target }, level),
 	})
 	if (!app.ok) {
 		writeLog('codex.startup.error', { error: app.error.message }, 'error')

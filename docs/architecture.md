@@ -57,7 +57,8 @@
 ## Tool bridge
 
 - Claude tools are registered as app-server dynamic tools. Codex shell, patch,
-  environment, and multi-agent execution are disabled at the child or thread boundary.
+  environment, `multi_agent`, and `multi_agent_v2` are disabled when the child starts;
+  only Claude Code owns subagent lifecycle through its client-defined Agent tool.
   App-server inherits web-search policy from the effective user and project
   `CODEX_HOME` configuration; Claudex does not override it.
 - Before each new or resumed model turn, Claudex refreshes effective Codex config.
