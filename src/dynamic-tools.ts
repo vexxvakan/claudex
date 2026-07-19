@@ -1,0 +1,420 @@
+import type Anthropic from '@anthropic-ai/sdk'
+
+import { type Result, fail, ok } from './result.ts'
+import { isRecord } from './value.ts'
+
+export const PARALLEL_TOOL_NAME = 'claude_parallel'
+export const CLIENT_TOOL_NAME = 'claude_tool'
+export const CLIENT_TOOL_NAMESPACE = 'claude_tools'
+
+export interface DynamicFunctionToolSpec {
+	readonly description: string
+	readonly deferLoading?: boolean
+	readonly inputSchema: Record<string, unknown>
+	readonly name: string
+	readonly type: 'function'
+}
+
+export interface DynamicToolNamespaceSpec {
+	readonly description: string
+	readonly name: string
+	readonly tools: readonly DynamicFunctionToolSpec[]
+	readonly type: 'namespace'
+}
+
+export type DynamicToolSpec = DynamicFunctionToolSpec | DynamicToolNamespaceSpec
+
+export interface DynamicToolCall {
+	readonly arguments: unknown
+	readonly callId: string
+	readonly namespace?: string | null
+	readonly threadId: string
+	readonly tool: string
+	readonly turnId: string
+}
+
+export interface ClaudeToolUse {
+	readonly id: string
+	readonly input: unknown
+	readonly name: string
+	readonly type: 'tool_use'
+}
+
+export interface DynamicToolOutput {
+	readonly contentItems: readonly (
+		| { readonly text: string; readonly type: 'inputText' }
+		| { readonly imageUrl: string; readonly type: 'inputImage' }
+	)[]
+	readonly success: boolean
+}
+
+interface PendingBatch {
+	readonly calls: readonly ClaudeToolUse[]
+	readonly resolve: (output: DynamicToolOutput) => void
+}
+
+const PARALLEL_DESCRIPTION =
+	'Run two or more independent Claude client tools concurrently. Call this once from exec instead of calling the child tools individually.'
+const CLIENT_TOOL_DESCRIPTION =
+	'Call one Claude Code client tool discovered by ToolSearch. Pass the exact discovered tool name and its arguments.'
+
+const CLIENT_TOOL_SCHEMA = {
+	additionalProperties: false,
+	properties: {
+		arguments: { type: 'object' },
+		name: { type: 'string' },
+	},
+	required: ['name', 'arguments'],
+	type: 'object',
+} as const
+
+const PARALLEL_SCHEMA = {
+	additionalProperties: false,
+	properties: {
+		calls: {
+			items: {
+				additionalProperties: false,
+				properties: {
+					arguments: { type: 'object' },
+					name: { type: 'string' },
+				},
+				required: ['name', 'arguments'],
+				type: 'object',
+			},
+			minItems: 2,
+			type: 'array',
+		},
+	},
+	required: ['calls'],
+	type: 'object',
+} as const
+
+export function toolInstructions(options: {
+	readonly clientToolSearch: boolean
+	readonly codexWebSearchDisabled: boolean
+	readonly codexWebSearchEnabled: boolean
+	readonly deferredToolsAvailable: boolean
+}): string {
+	const instructions = [
+		'Claude Code owns and executes all client tools.',
+		`When two or more client tool calls are independent, use the shipped exec tool to call ${PARALLEL_TOOL_NAME} exactly once with every child call.`,
+		'Do not call independent client tools one at a time.',
+		'Call a client tool directly only when there is exactly one call or a later call depends on an earlier result.',
+	]
+	if (options.deferredToolsAvailable) {
+		instructions.push(
+			`Deferred Claude client tools belong to the ${CLIENT_TOOL_NAMESPACE} namespace. Use tool_search to discover them before calling them.`,
+		)
+	}
+	if (options.clientToolSearch) {
+		instructions.push(
+			`Claude Code's ToolSearch owns its deferred client registry. Call ToolSearch to discover a client tool, then call ${CLIENT_TOOL_NAME} with the returned tool name and arguments. Use ${PARALLEL_TOOL_NAME} instead when two or more discovered client tools are independent.`,
+		)
+	}
+	if (options.codexWebSearchDisabled && options.clientToolSearch) {
+		instructions.push(
+			`Codex hosted web search is disabled by the user's config. For web tasks, use ToolSearch to load WebSearch and then call it through ${CLIENT_TOOL_NAME}.`,
+		)
+	}
+	if (options.codexWebSearchEnabled) {
+		instructions.push(
+			"Codex hosted web search is enabled by the user's config. Use Codex web search directly; do not discover or call Claude Code's WebSearch client tool.",
+		)
+	}
+	return instructions.join('\n')
+}
+
+function isToolSearch(type: string): boolean {
+	return type === 'tool_search_tool_bm25' || type === 'tool_search_tool_bm25_20251119'
+}
+
+function isRegexToolSearch(type: string): boolean {
+	return type === 'tool_search_tool_regex' || type === 'tool_search_tool_regex_20251119'
+}
+
+export function dynamicToolSpecs(
+	tools: Anthropic.MessageCreateParams['tools'],
+): Result<readonly DynamicToolSpec[]> {
+	const eager: DynamicFunctionToolSpec[] = []
+	const deferred: DynamicFunctionToolSpec[] = []
+	let hasClientToolSearch = false
+	let hasToolSearch = false
+	for (const [index, value] of (tools ?? []).entries()) {
+		if (isRecord(value) && typeof value.type === 'string' && value.type !== 'custom') {
+			if (isToolSearch(value.type)) {
+				hasToolSearch = true
+				continue
+			}
+			if (isRegexToolSearch(value.type)) {
+				return fail(
+					`hosted tool ${value.type} requires regex discovery, which Codex does not support`,
+					400,
+				)
+			}
+			return fail(`hosted tool ${value.type} is unsupported by Codex app-server`, 400)
+		}
+		if (isRecord(value) && value.eager_input_streaming != null) {
+			return fail(
+				`tools[${index}].eager_input_streaming: eager tool input streaming is unsupported by Codex`,
+				400,
+			)
+		}
+		if (isRecord(value) && value.input_examples !== undefined) {
+			return fail(
+				`tools[${index}].input_examples: tool input examples are unsupported by Codex`,
+				400,
+			)
+		}
+		if (!isRecord(value) || typeof value.name !== 'string' || !isRecord(value.input_schema)) {
+			continue
+		}
+		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(value.name)) {
+			return fail(`tool name ${value.name} is not supported by Codex app-server`, 400)
+		}
+		if (value.name === PARALLEL_TOOL_NAME || value.name === CLIENT_TOOL_NAME) {
+			return fail(`${value.name} is reserved by Claudex`, 400)
+		}
+		if (value.name === 'ToolSearch') hasClientToolSearch = true
+		const spec: DynamicFunctionToolSpec = {
+			description: typeof value.description === 'string' ? value.description : '',
+			inputSchema: value.input_schema,
+			name: value.name,
+			type: 'function',
+		}
+		if (value.defer_loading === true) deferred.push({ ...spec, deferLoading: true })
+		else eager.push(spec)
+	}
+	if (deferred.length > 0 && !hasToolSearch && !hasClientToolSearch) {
+		return fail('deferred client tools require a ToolSearch declaration', 400)
+	}
+	const specs: DynamicToolSpec[] = [...eager]
+	if (eager.length + deferred.length > 0) {
+		specs.push({
+			description: CLIENT_TOOL_DESCRIPTION,
+			inputSchema: CLIENT_TOOL_SCHEMA,
+			name: CLIENT_TOOL_NAME,
+			type: 'function',
+		})
+		specs.push({
+			description: PARALLEL_DESCRIPTION,
+			inputSchema: PARALLEL_SCHEMA,
+			name: PARALLEL_TOOL_NAME,
+			type: 'function',
+		})
+	}
+	if (deferred.length > 0 && hasToolSearch) {
+		specs.push({
+			description: 'Claude Code client tools available through hosted tool discovery.',
+			name: CLIENT_TOOL_NAMESPACE,
+			tools: deferred,
+			type: 'namespace',
+		})
+	}
+	return ok(specs)
+}
+
+export function dynamicToolNames(specs: readonly DynamicToolSpec[]): ReadonlySet<string> {
+	const names = new Set<string>()
+	for (const spec of specs) {
+		if (spec.type === 'function') {
+			if (spec.name !== PARALLEL_TOOL_NAME && spec.name !== CLIENT_TOOL_NAME) {
+				names.add(spec.name)
+			}
+			continue
+		}
+		for (const tool of spec.tools) names.add(tool.name)
+	}
+	return names
+}
+
+export function hasDeferredTools(specs: readonly DynamicToolSpec[]): boolean {
+	return specs.some((spec) => spec.type === 'namespace' && spec.tools.length > 0)
+}
+
+function parseChildren(
+	call: DynamicToolCall,
+	registered: ReadonlySet<string>,
+): Result<readonly Omit<ClaudeToolUse, 'id'>[]> {
+	if (
+		call.namespace !== undefined &&
+		call.namespace !== null &&
+		call.namespace !== CLIENT_TOOL_NAMESPACE
+	) {
+		return fail('Codex requested an unknown client tool namespace', 502)
+	}
+	if (call.tool === CLIENT_TOOL_NAME) {
+		if (
+			!isRecord(call.arguments) ||
+			typeof call.arguments.name !== 'string' ||
+			!isRecord(call.arguments.arguments) ||
+			!registered.has(call.arguments.name)
+		) {
+			return fail('Codex returned an invalid discovered client tool call', 502)
+		}
+		return ok([
+			{
+				input: call.arguments.arguments,
+				name: call.arguments.name,
+				type: 'tool_use',
+			},
+		])
+	}
+	if (call.tool !== PARALLEL_TOOL_NAME) {
+		if (!registered.has(call.tool)) return fail('Codex requested an unknown client tool', 502)
+		return ok([{ input: call.arguments, name: call.tool, type: 'tool_use' }])
+	}
+	if (!isRecord(call.arguments) || !Array.isArray(call.arguments.calls)) {
+		return fail('Codex returned an invalid parallel tool batch', 502)
+	}
+	if (call.arguments.calls.length < 2) {
+		return fail('Codex returned a parallel tool batch with fewer than two calls', 502)
+	}
+	const children: Omit<ClaudeToolUse, 'id'>[] = []
+	for (const child of call.arguments.calls) {
+		if (
+			!isRecord(child) ||
+			typeof child.name !== 'string' ||
+			child.name === PARALLEL_TOOL_NAME ||
+			child.name === CLIENT_TOOL_NAME ||
+			!registered.has(child.name) ||
+			!isRecord(child.arguments)
+		) {
+			return fail('Codex returned an invalid parallel tool child', 502)
+		}
+		children.push({ input: child.arguments, name: child.name, type: 'tool_use' })
+	}
+	return ok(children)
+}
+
+function resultBlocks(
+	messages: Anthropic.MessageCreateParams['messages'],
+): Map<string, Anthropic.ToolResultBlockParam> {
+	const results = new Map<string, Anthropic.ToolResultBlockParam>()
+	for (const message of messages) {
+		if (message.role !== 'user' || !Array.isArray(message.content)) continue
+		for (const block of message.content) {
+			if (block.type === 'tool_result') results.set(block.tool_use_id, block)
+		}
+	}
+	return results
+}
+
+function appendContent(
+	items: DynamicToolOutput['contentItems'][number][],
+	content: Anthropic.ToolResultBlockParam['content'],
+): void {
+	if (typeof content === 'string') {
+		if (content.length > 0) items.push({ text: content, type: 'inputText' })
+		return
+	}
+	for (const block of content ?? []) {
+		if (block.type === 'text') {
+			items.push({ text: block.text, type: 'inputText' })
+		} else if (block.type === 'tool_reference') {
+			items.push({ text: `[tool_reference:${block.tool_name}]`, type: 'inputText' })
+		} else if (
+			block.type === 'image' &&
+			block.source.type === 'base64' &&
+			typeof block.source.data === 'string'
+		) {
+			items.push({
+				imageUrl: `data:${block.source.media_type};base64,${block.source.data}`,
+				type: 'inputImage',
+			})
+		}
+	}
+}
+
+export class DynamicToolBridge {
+	readonly #pending = new Map<string, PendingBatch>()
+
+	get pendingCount(): number {
+		return new Set(this.#pending.values()).size
+	}
+
+	hasResult(messages: Anthropic.MessageCreateParams['messages']): boolean {
+		for (const id of resultBlocks(messages).keys()) {
+			if (this.#pending.has(id)) return true
+		}
+		return false
+	}
+
+	discoveredTools(messages: Anthropic.MessageCreateParams['messages']): ReadonlySet<string> {
+		const available = resultBlocks(messages)
+		const names = new Set<string>()
+		for (const [id, result] of available) {
+			const batch = this.#pending.get(id)
+			if (batch?.calls.some((call) => call.name === 'ToolSearch') !== true) continue
+			if (!Array.isArray(result.content)) continue
+			for (const block of result.content) {
+				if (block.type === 'tool_reference') names.add(block.tool_name)
+			}
+		}
+		return names
+	}
+
+	expire(): void {
+		const batches = new Set(this.#pending.values())
+		this.#pending.clear()
+		for (const batch of batches) {
+			batch.resolve({
+				contentItems: [{ text: 'Claude client tool results timed out.', type: 'inputText' }],
+				success: false,
+			})
+		}
+	}
+
+	suspend(
+		call: DynamicToolCall,
+		registered: ReadonlySet<string>,
+	): Result<{
+		readonly output: Promise<DynamicToolOutput>
+		readonly toolUses: readonly ClaudeToolUse[]
+	}> {
+		const parsed = parseChildren(call, registered)
+		if (!parsed.ok) return parsed
+		const toolUses = parsed.value.map((child) => ({
+			id: `toolu_${crypto.randomUUID().replaceAll('-', '')}`,
+			input: child.input,
+			name: child.name,
+			type: child.type,
+		}))
+		let resolve!: (output: DynamicToolOutput) => void
+		const output = new Promise<DynamicToolOutput>((done) => {
+			resolve = done
+		})
+		const batch = { calls: toolUses, resolve }
+		for (const toolUse of toolUses) this.#pending.set(toolUse.id, batch)
+		return ok({ output, toolUses })
+	}
+
+	resume(messages: Anthropic.MessageCreateParams['messages']): Result<boolean> {
+		const available = resultBlocks(messages)
+		const batches = new Set<PendingBatch>()
+		for (const id of available.keys()) {
+			const batch = this.#pending.get(id)
+			if (batch !== undefined) batches.add(batch)
+		}
+		if (batches.size === 0) return ok(false)
+		if (batches.size !== 1) return fail('tool results span multiple active Codex turns', 400)
+		const batch = [...batches][0] as PendingBatch
+		if (!batch.calls.every((call) => available.has(call.id))) {
+			return fail('parallel tool response is incomplete', 400)
+		}
+		const contentItems: DynamicToolOutput['contentItems'][number][] = []
+		let success = true
+		for (const [index, call] of batch.calls.entries()) {
+			const result = available.get(call.id) as Anthropic.ToolResultBlockParam
+			const failed = result.is_error === true
+			success &&= !failed
+			contentItems.push({
+				text: `[${index + 1}:${call.name}:${failed ? 'error' : 'success'}]`,
+				type: 'inputText',
+			})
+			appendContent(contentItems, result.content)
+			this.#pending.delete(call.id)
+		}
+		batch.resolve({ contentItems, success })
+		return ok(true)
+	}
+}

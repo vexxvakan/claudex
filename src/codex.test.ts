@@ -1,0 +1,705 @@
+import type Anthropic from '@anthropic-ai/sdk'
+import { expect, test } from 'bun:test'
+
+import type { AppServerClient } from './app-server.ts'
+import { CodexBridge } from './codex.ts'
+import { dynamicToolSpecs } from './dynamic-tools.ts'
+import { LineageRegistry } from './lineage.ts'
+import { translateRequest } from './translate.ts'
+
+class FakeApp implements AppServerClient {
+	readonly exited = new Promise<number>(() => undefined)
+	readonly notifications = new Map<string, (params: unknown) => void>()
+	readonly threadIsolation = {
+		mcpServers: { standalone: { enabled: false as const } },
+		plugins: { 'example@example': { enabled: false as const } },
+	}
+	webSearchMode: AppServerClient['webSearchMode'] = 'live'
+	requestHandler: ((params: unknown) => unknown | Promise<unknown>) | undefined
+	readonly requests: { method: string; params: unknown }[] = []
+
+	close(): Promise<void> {
+		return Promise.resolve()
+	}
+
+	notify(): void {}
+
+	refreshConfig(): Promise<void> {
+		return Promise.resolve()
+	}
+
+	onNotification(method: string, handler: (params: unknown) => void): () => void {
+		this.notifications.set(method, handler)
+		return () => this.notifications.delete(method)
+	}
+
+	onRequest(_method: string, handler: (params: unknown) => unknown | Promise<unknown>): () => void {
+		this.requestHandler = handler
+		return () => {
+			this.requestHandler = undefined
+		}
+	}
+
+	request<T>(method: string, params?: unknown): Promise<T> {
+		this.requests.push({ method, params })
+		if (method === 'thread/start') {
+			return Promise.resolve({ thread: { id: 'thread-1' } } as T)
+		}
+		if (method === 'turn/start') {
+			return Promise.resolve({ turn: { id: 'turn-1' } } as T)
+		}
+		return Promise.resolve({} as T)
+	}
+}
+
+const baseRequest: Anthropic.MessageCreateParams = {
+	max_tokens: 128,
+	messages: [{ content: 'Inspect both files', role: 'user' }],
+	model: 'gpt-5.6-luna',
+	output_config: { format: { schema: { type: 'object' }, type: 'json_schema' } },
+	stream: true,
+	tools: [
+		{
+			input_schema: { properties: { path: { type: 'string' } }, type: 'object' },
+			name: 'read_file',
+		},
+	],
+}
+
+async function events(response: Response): Promise<unknown[]> {
+	const body = await response.text()
+	return body
+		.split('\n')
+		.filter((line) => line.startsWith('data: '))
+		.map((line) => JSON.parse(line.slice(6)))
+}
+
+test('starts one persistent app-server thread with client and parallel tools', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'thread/start')
+	expect(start).toBeDefined()
+	expect(JSON.stringify(start?.params)).toContain('"name":"claude_parallel"')
+	expect(JSON.stringify(start?.params)).toContain('"code_mode":{"enabled":true}')
+	expect(start?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				features: expect.objectContaining({
+					apps: false,
+					plugins: false,
+					remote_plugin: false,
+				}),
+				mcp_servers: { standalone: { enabled: false } },
+				model_auto_compact_token_limit: 200_000,
+				model_context_window: 200_000,
+				plugins: { 'example@example': { enabled: false } },
+			}),
+		}),
+	)
+	expect(JSON.stringify(start?.params)).toContain('Codex hosted web search is enabled')
+	expect(JSON.stringify(start?.params)).not.toContain('"web_search"')
+	expect(app.requests.map((request) => request.method)).toEqual(['thread/start', 'turn/start'])
+	expect(app.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({
+			effort: 'medium',
+			outputSchema: { type: 'object' },
+			summary: 'concise',
+		}),
+	)
+	if (!result.ok) return
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'done',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const output = await events(result.value)
+	expect(output.some((event) => JSON.stringify(event).includes('"text":"done"'))).toBe(true)
+})
+
+test('translates reasoning summaries and Anthropic token accounting', async () => {
+	const app = new FakeApp()
+	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
+	const bridge = new CodexBridge(app, {
+		logger: (event, fields) => logs.push({ event, fields }),
+	})
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	app.notifications.get('item/reasoning/summaryTextDelta')?.({
+		delta: 'Checking the relevant files.',
+		itemId: 'reasoning-1',
+		summaryIndex: 0,
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'done',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 800, inputTokens: 1000, outputTokens: 25 },
+			total: { cachedInputTokens: 800, inputTokens: 1000, outputTokens: 25 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const output = await events(result.value)
+	expect(output).toContainEqual(
+		expect.objectContaining({
+			delta: { thinking: 'Checking the relevant files.', type: 'thinking_delta' },
+			type: 'content_block_delta',
+		}),
+	)
+	expect(output).toContainEqual(
+		expect.objectContaining({
+			delta: { signature: 'claudex:discarded:v1', type: 'signature_delta' },
+			type: 'content_block_delta',
+		}),
+	)
+	expect(output).toContainEqual({
+		delta: { stop_reason: 'end_turn', stop_sequence: null },
+		type: 'message_delta',
+		usage: {
+			cache_creation_input_tokens: 0,
+			cache_read_input_tokens: 800,
+			input_tokens: 200,
+			output_tokens: 25,
+		},
+	})
+	expect(bridge.usageSnapshot()).toEqual(
+		expect.objectContaining({
+			cache_read_input_tokens: 800,
+			estimated_cost_usd: 0.00043,
+			input_tokens: 200,
+			output_tokens: 25,
+			total_input_tokens: 1000,
+			turns: 1,
+		}),
+	)
+	expect(logs.find((entry) => entry.event === 'codex.turn.complete')?.fields).toEqual(
+		expect.objectContaining({
+			estimated_cost_usd: 0.00043,
+			session_estimated_cost_usd: 0.00043,
+		}),
+	)
+})
+
+test('reports the latest context while accounting for every completion in a tool loop', async () => {
+	const app = new FakeApp()
+	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
+	const bridge = new CodexBridge(app, {
+		logger: (event, fields) => logs.push({ event, fields }),
+	})
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 100, inputTokens: 1000, outputTokens: 20 },
+			total: { cachedInputTokens: 100, inputTokens: 1000, outputTokens: 20 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 900, inputTokens: 1100, outputTokens: 30 },
+			total: { cachedInputTokens: 1000, inputTokens: 2100, outputTokens: 50 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const output = await events(result.value)
+	expect(output).toContainEqual(
+		expect.objectContaining({
+			usage: {
+				cache_creation_input_tokens: 0,
+				cache_read_input_tokens: 900,
+				input_tokens: 200,
+				output_tokens: 30,
+			},
+		}),
+	)
+	expect(bridge.usageSnapshot()).toEqual(
+		expect.objectContaining({
+			cache_read_input_tokens: 1000,
+			input_tokens: 1100,
+			output_tokens: 50,
+			total_input_tokens: 2100,
+			turns: 1,
+		}),
+	)
+	expect(logs.find((entry) => entry.event === 'codex.turn.complete')?.fields).toEqual(
+		expect.objectContaining({
+			billable_cache_read_input_tokens: 1000,
+			billable_input_tokens: 2100,
+			cache_read_input_tokens: 900,
+			input_tokens: 1100,
+			output_tokens: 30,
+		}),
+	)
+})
+
+test('registers Anthropic deferred tools in the Codex discovery namespace', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		tools: [
+			{
+				defer_loading: true,
+				description: 'Read one file',
+				input_schema: { properties: { path: { type: 'string' } }, type: 'object' },
+				name: 'read_file',
+			},
+			{ name: 'tool_search', type: 'tool_search_tool_bm25_20251119' },
+		] as NonNullable<Anthropic.MessageCreateParams['tools']>,
+	})
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'thread/start')
+	expect(start?.params).toEqual(
+		expect.objectContaining({
+			dynamicTools: expect.arrayContaining([
+				expect.objectContaining({
+					name: 'claude_tools',
+					tools: [
+						expect.objectContaining({
+							deferLoading: true,
+							name: 'read_file',
+						}),
+					],
+					type: 'namespace',
+				}),
+			]),
+		}),
+	)
+	expect(JSON.stringify(start?.params)).toContain('Use tool_search')
+})
+
+test('routes disabled Codex web search through Claude Code discovery instructions', async () => {
+	const app = new FakeApp()
+	app.webSearchMode = 'disabled'
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		tools: [
+			{
+				description: 'Search for deferred tools',
+				input_schema: { properties: { query: { type: 'string' } }, type: 'object' },
+				name: 'ToolSearch',
+			},
+			{
+				defer_loading: true,
+				input_schema: { properties: {}, type: 'object' },
+				name: 'deferred_tool',
+			},
+		],
+	})
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'thread/start')
+	expect(JSON.stringify(start?.params)).toContain('Codex hosted web search is disabled by the user')
+	expect(JSON.stringify(start?.params)).toContain('"name":"claude_tool"')
+	expect(JSON.stringify(start?.params)).not.toContain('"name":"claude_tools"')
+})
+
+test('keeps a 1M model identity while resuming parallel tool results', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const longContextRequest = { ...baseRequest, model: 'gpt-5.6-luna-1m[1m]' }
+	const first = await bridge.createMessage(longContextRequest)
+	expect(first.ok).toBe(true)
+	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				model_auto_compact_token_limit: 1_000_000,
+				model_context_window: 1_050_000,
+			}),
+			model: 'gpt-5.6-luna',
+		}),
+	)
+	const pending = app.requestHandler?.({
+		arguments: {
+			calls: [
+				{ arguments: { path: 'a.ts' }, name: 'read_file' },
+				{ arguments: { path: 'b.ts' }, name: 'read_file' },
+			],
+		},
+		callId: 'call-1',
+		namespace: null,
+		threadId: 'thread-1',
+		tool: 'claude_parallel',
+		turnId: 'turn-1',
+	})
+	if (!first.ok) return
+	const firstEvents = await events(first.value)
+	const toolUses = firstEvents
+		.map((event) => event as { content_block?: { id?: string; type?: string } })
+		.filter((event) => event.content_block?.type === 'tool_use')
+	expect(toolUses).toHaveLength(2)
+	const second = await bridge.createMessage({
+		...longContextRequest,
+		messages: [
+			...baseRequest.messages,
+			{
+				content: toolUses.map((event, index) => ({
+					id: event.content_block?.id ?? '',
+					input: { path: index === 0 ? 'a.ts' : 'b.ts' },
+					name: 'read_file',
+					type: 'tool_use' as const,
+				})),
+				role: 'assistant',
+			},
+			{
+				content: toolUses.map((event, index) => ({
+					content: `result-${index}`,
+					tool_use_id: event.content_block?.id ?? '',
+					type: 'tool_result' as const,
+				})),
+				role: 'user',
+			},
+		],
+	})
+	expect(second.ok).toBe(true)
+	expect(await pending).toEqual({
+		contentItems: [
+			{ text: '[1:read_file:success]', type: 'inputText' },
+			{ text: 'result-0', type: 'inputText' },
+			{ text: '[2:read_file:success]', type: 'inputText' },
+			{ text: 'result-1', type: 'inputText' },
+		],
+		success: true,
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (second.ok) {
+		const secondEvents = await events(second.value)
+		expect(secondEvents[0]).toEqual(
+			expect.objectContaining({
+				message: expect.objectContaining({ model: 'gpt-5.6-luna-1m[1m]' }),
+			}),
+		)
+	}
+})
+
+test('returns a non-streaming Anthropic message when streaming is disabled', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const pending = bridge.createMessage({ ...baseRequest, stream: false })
+	await Bun.sleep(0)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'plain response',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 750, inputTokens: 1000, outputTokens: 12 },
+			total: { cachedInputTokens: 750, inputTokens: 1000, outputTokens: 12 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const result = await pending
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	expect(result.value.headers.get('content-type')).toContain('application/json')
+	const message = (await result.value.json()) as Anthropic.Message
+	expect(message.content[0]?.type === 'text' ? message.content[0].text : undefined).toBe(
+		'plain response',
+	)
+	expect(message.usage).toEqual(
+		expect.objectContaining({
+			cache_creation_input_tokens: 0,
+			cache_read_input_tokens: 750,
+			input_tokens: 250,
+			output_tokens: 12,
+		}),
+	)
+})
+
+test('preserves Claude Code text prefill after the current user turn', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			{ content: 'Inspect both files', role: 'user' },
+			{ content: 'Prefilled answer:', role: 'assistant' },
+		],
+	})
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'turn/start')
+	expect(JSON.stringify(start?.params)).toContain('client-supplied prefill')
+	expect(JSON.stringify(start?.params)).toContain('Prefilled answer:')
+})
+
+test('accepts Claude Code system-role instructions after the user turn', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			{ content: 'Inspect both files', role: 'user' },
+			{ content: 'Use the requested response format', role: 'system' },
+		],
+	})
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'thread/start')
+	expect(JSON.stringify(start?.params)).toContain('Use the requested response format')
+})
+
+test('continues a forked transcript ending in a completed historical tool result', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			{ content: 'Inspect the repository.', role: 'user' },
+			{
+				content: [
+					{
+						id: 'toolu_historical',
+						input: { file_path: '/tmp/example' },
+						name: 'Read',
+						type: 'tool_use',
+					},
+				],
+				role: 'assistant',
+			},
+			{
+				content: [
+					{
+						content: 'historical result',
+						tool_use_id: 'toolu_historical',
+						type: 'tool_result',
+					},
+				],
+				role: 'user',
+			},
+		],
+	})
+	expect(result.ok).toBe(true)
+	expect(app.requests.map((request) => request.method)).toEqual([
+		'thread/start',
+		'thread/inject_items',
+		'turn/start',
+	])
+	const started = app.requests.find((request) => request.method === 'turn/start')
+	expect(JSON.stringify(started?.params)).toContain(
+		'Continue from the client-supplied conversation history.',
+	)
+})
+
+test('rejects an unpaired historical tool result', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			{
+				content: [
+					{
+						content: 'orphan',
+						tool_use_id: 'toolu_missing',
+						type: 'tool_result',
+					},
+				],
+				role: 'user',
+			},
+		],
+	})
+	expect(result.ok).toBe(false)
+	if (!result.ok) {
+		expect(result.error.message).toBe('tool_result does not match an active Codex tool call')
+	}
+})
+
+test('rejects a stale result paired with a non-adjacent tool call', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			{ content: 'Inspect the repository.', role: 'user' },
+			{
+				content: [
+					{
+						id: 'toolu_stale',
+						input: { file_path: '/tmp/example' },
+						name: 'Read',
+						type: 'tool_use',
+					},
+				],
+				role: 'assistant',
+			},
+			{ content: 'Start a different task.', role: 'user' },
+			{ content: 'Ready.', role: 'assistant' },
+			{
+				content: [
+					{
+						content: 'stale result',
+						tool_use_id: 'toolu_stale',
+						type: 'tool_result',
+					},
+				],
+				role: 'user',
+			},
+		],
+	})
+	expect(result.ok).toBe(false)
+	if (!result.ok) {
+		expect(result.error.message).toBe('tool_result does not match an active Codex tool call')
+	}
+})
+
+test('resumes a persisted Codex thread instead of reseeding its transcript', async () => {
+	const app = new FakeApp()
+	const registry = LineageRegistry.ephemeral()
+	const translated = translateRequest(baseRequest)
+	const specs = dynamicToolSpecs(baseRequest.tools)
+	expect(translated.ok && specs.ok).toBe(true)
+	if (!translated.ok || !specs.ok) return
+	registry.touch({
+		createdAt: 1,
+		lastUsedAt: Date.now(),
+		messageHashes: [],
+		scopeHash: registry.hash({
+			instructions: translated.value.instructions,
+			model: translated.value.model,
+			responseModel: 'gpt-5.6-luna',
+			tools: specs.value,
+			webSearchMode: 'live',
+		}),
+		threadId: 'thread-1',
+	})
+	const bridge = new CodexBridge(app, { registry })
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	expect(app.requests.map((request) => request.method)).toEqual(['thread/resume', 'turn/start'])
+	const resumed = app.requests.find((request) => request.method === 'thread/resume')
+	expect(resumed?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				features: expect.objectContaining({ apps: false, plugins: false }),
+				mcp_servers: { standalone: { enabled: false } },
+				model_auto_compact_token_limit: 200_000,
+				model_context_window: 200_000,
+				plugins: { 'example@example': { enabled: false } },
+			}),
+		}),
+	)
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 1000, inputTokens: 2000, outputTokens: 20 },
+			total: { cachedInputTokens: 5000, inputTokens: 12_000, outputTokens: 120 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	expect(bridge.usageSnapshot()).toEqual(
+		expect.objectContaining({
+			cache_read_input_tokens: 1000,
+			input_tokens: 1000,
+			output_tokens: 20,
+			total_input_tokens: 2000,
+		}),
+	)
+})
+
+test('matches a returned assistant message after a bridge restart', async () => {
+	const registry = LineageRegistry.ephemeral()
+	const firstApp = new FakeApp()
+	const firstBridge = new CodexBridge(firstApp, { registry })
+	const first = await firstBridge.createMessage(baseRequest)
+	expect(first.ok).toBe(true)
+	firstApp.notifications.get('item/agentMessage/delta')?.({
+		delta: 'remembered',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	firstApp.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+
+	const secondApp = new FakeApp()
+	const secondBridge = new CodexBridge(secondApp, { registry })
+	const second = await secondBridge.createMessage({
+		...baseRequest,
+		messages: [
+			...baseRequest.messages,
+			{ content: [{ text: 'remembered', type: 'text' }], role: 'assistant' },
+			{ content: 'What did you remember?', role: 'user' },
+		],
+	})
+	expect(second.ok).toBe(true)
+	expect(secondApp.requests.map((request) => request.method)).toEqual([
+		'thread/resume',
+		'turn/start',
+	])
+})
+
+test('unsubscribes a completed thread and resumes it for the next turn', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const first = await bridge.createMessage(baseRequest)
+	expect(first.ok).toBe(true)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'remembered',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	await Bun.sleep(0)
+	const second = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			...baseRequest.messages,
+			{ content: [{ text: 'remembered', type: 'text' }], role: 'assistant' },
+			{ content: 'Continue.', role: 'user' },
+		],
+	})
+	expect(second.ok).toBe(true)
+	expect(app.requests.map((request) => request.method)).toEqual([
+		'thread/start',
+		'turn/start',
+		'thread/unsubscribe',
+		'thread/resume',
+		'turn/start',
+	])
+})

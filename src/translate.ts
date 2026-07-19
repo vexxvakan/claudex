@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto'
-
 import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
@@ -7,10 +5,22 @@ import { resolveModel } from './model-catalog.ts'
 import { type Result, fail, ok } from './result.ts'
 
 const SIGNATURE_PREFIX = 'claudex:v1:'
+const DISCARDED_SIGNATURE = 'claudex:discarded:v1'
 
 export interface TranslationOptions {
 	readonly modelOverride?: string
 	readonly reasoningOverride?: 'low' | 'medium' | 'high' | 'max'
+}
+
+type ReasoningEffort = NonNullable<
+	NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming['reasoning']>['effort']
+>
+
+export interface TranslatedRequest {
+	readonly effort: ReasoningEffort
+	readonly input: readonly OpenAI.Responses.ResponseInputItem[]
+	readonly instructions: string
+	readonly model: string
 }
 
 function unsupported(path: string, capability: string): Result<never> {
@@ -21,10 +31,15 @@ function encodeReasoning(item: OpenAI.Responses.ResponseReasoningItem): string {
 	return `${SIGNATURE_PREFIX}${Buffer.from(JSON.stringify(item)).toString('base64url')}`
 }
 
+function encodeDiscardedReasoning(): string {
+	return DISCARDED_SIGNATURE
+}
+
 function decodeReasoning(
 	signature: string,
 	path: string,
-): Result<OpenAI.Responses.ResponseReasoningItem> {
+): Result<OpenAI.Responses.ResponseReasoningItem | undefined> {
+	if (signature === DISCARDED_SIGNATURE) return ok(undefined)
 	if (!signature.startsWith(SIGNATURE_PREFIX)) {
 		return unsupported(path, 'foreign thinking signature')
 	}
@@ -56,16 +71,6 @@ function inputText(text: string): OpenAI.Responses.ResponseInputText {
 
 function outputText(text: string): OpenAI.Responses.ResponseOutputText {
 	return { annotations: [], text, type: 'output_text' }
-}
-
-function promptCacheKey(
-	model: string,
-	instructions: string,
-	tools: readonly OpenAI.Responses.Tool[],
-): string {
-	return `claudex:${createHash('sha256')
-		.update(JSON.stringify({ instructions, model, tools }))
-		.digest('hex')}`
 }
 
 function imageInput(block: Anthropic.ImageBlockParam): Result<OpenAI.Responses.ResponseInputImage> {
@@ -150,7 +155,8 @@ function toolResultOutput(
 			case 'search_result':
 				return unsupported(`${itemPath}.type`, 'search result tool output')
 			case 'tool_reference':
-				return unsupported(`${itemPath}.type`, 'tool reference output')
+				output.push(inputText(`[tool_reference:${item.tool_name}]`))
+				break
 		}
 	}
 	return ok({ call_id: block.tool_use_id, output, type: 'function_call_output' })
@@ -226,7 +232,7 @@ function messageItems(
 				flush()
 				const reasoning = decodeReasoning(block.signature, `${blockPath}.signature`)
 				if (!reasoning.ok) return reasoning
-				items.push(reasoning.value)
+				if (reasoning.value !== undefined) items.push(reasoning.value)
 				break
 			}
 			case 'tool_use':
@@ -293,9 +299,7 @@ function systemText(request: Anthropic.MessageCreateParams): Result<string> {
 function reasoningEffort(
 	request: Anthropic.MessageCreateParams,
 	options: TranslationOptions,
-): Result<
-	NonNullable<NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming['reasoning']>['effort']>
-> {
+): Result<ReasoningEffort> {
 	const explicit = options.reasoningOverride
 	if (explicit !== undefined) return ok(explicit === 'max' ? 'xhigh' : explicit)
 	if (request.output_config?.effort !== undefined && request.output_config.effort !== null) {
@@ -310,89 +314,6 @@ function reasoningEffort(
 	if (request.thinking.budget_tokens <= 8192) return ok('medium')
 	if (request.thinking.budget_tokens <= 16_384) return ok('high')
 	return ok('xhigh')
-}
-
-function caller(
-	value: readonly string[] | undefined,
-): Array<'direct' | 'programmatic'> | undefined {
-	if (value === undefined) return undefined
-	const mapped = new Set<'direct' | 'programmatic'>()
-	for (const item of value) mapped.add(item === 'direct' ? 'direct' : 'programmatic')
-	return [...mapped]
-}
-
-function responseTool(tool: Anthropic.ToolUnion, index: number): Result<OpenAI.Responses.Tool> {
-	const path = `tools[${index}]`
-	switch (tool.type) {
-		case undefined:
-		case null:
-		case 'custom':
-			if (tool.eager_input_streaming !== undefined && tool.eager_input_streaming !== null) {
-				return unsupported(`${path}.eager_input_streaming`, 'eager tool input streaming')
-			}
-			if (tool.input_examples !== undefined) {
-				return unsupported(`${path}.input_examples`, 'tool input examples')
-			}
-			const allowedCallers = caller(tool.allowed_callers)
-			const functionTool: OpenAI.Responses.FunctionTool = {
-				name: tool.name,
-				parameters: tool.input_schema,
-				strict: tool.strict ?? false,
-				type: 'function',
-				...(allowedCallers === undefined ? {} : { allowed_callers: allowedCallers }),
-				...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
-				...(tool.description === undefined ? {} : { description: tool.description }),
-			}
-			return ok(functionTool)
-		case 'web_search_20250305':
-		case 'web_search_20260209':
-		case 'web_search_20260318':
-			if (tool.blocked_domains !== undefined && tool.blocked_domains !== null) {
-				return unsupported(`${path}.blocked_domains`, 'blocked web-search domains')
-			}
-			if (tool.max_uses !== undefined && tool.max_uses !== null) {
-				return unsupported(`${path}.max_uses`, 'web-search use limits')
-			}
-			if ('response_inclusion' in tool && tool.response_inclusion !== undefined) {
-				return unsupported(`${path}.response_inclusion`, 'web-search response inclusion')
-			}
-			if (tool.defer_loading === true) {
-				return unsupported(`${path}.defer_loading`, 'deferred hosted web search')
-			}
-			return ok({
-				type: 'web_search',
-				...(tool.allowed_domains === undefined || tool.allowed_domains === null
-					? {}
-					: { filters: { allowed_domains: tool.allowed_domains } }),
-				...(tool.user_location === undefined ? {} : { user_location: tool.user_location }),
-			})
-		case 'tool_search_tool_bm25':
-		case 'tool_search_tool_bm25_20251119':
-		case 'tool_search_tool_regex':
-		case 'tool_search_tool_regex_20251119':
-			return ok({ execution: 'server', type: 'tool_search' })
-		default:
-			return unsupported(`${path}.type`, `Anthropic tool ${tool.type}`)
-	}
-}
-
-function toolChoice(
-	request: Anthropic.MessageCreateParams,
-): Result<NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming['tool_choice']>> {
-	const choice = request.tool_choice
-	if (choice === undefined || choice.type === 'auto') return ok('auto')
-	if (choice.type === 'none') return ok('none')
-	if (choice.type === 'any') return ok('required')
-	const tool = request.tools?.find((candidate) => candidate.name === choice.name)
-	if (
-		tool !== undefined &&
-		tool.type !== undefined &&
-		tool.type !== null &&
-		tool.type !== 'custom'
-	) {
-		return unsupported('tool_choice.name', 'forcing a hosted Anthropic tool')
-	}
-	return ok({ name: choice.name, type: 'function' })
 }
 
 function validateRequestCapabilities(request: Anthropic.MessageCreateParams): Result<void> {
@@ -414,10 +335,10 @@ function validateRequestCapabilities(request: Anthropic.MessageCreateParams): Re
 	return ok(undefined)
 }
 
-export function toResponsesRequest(
+export function translateRequest(
 	request: Anthropic.MessageCreateParams,
 	options: TranslationOptions = {},
-): Result<OpenAI.Responses.ResponseCreateParamsStreaming> {
+): Result<TranslatedRequest> {
 	const capabilities = validateRequestCapabilities(request)
 	if (!capabilities.ok) return capabilities
 	const instructions = systemText(request)
@@ -431,49 +352,16 @@ export function toResponsesRequest(
 		input.push(...items.value)
 	}
 	if (input.length === 0) return fail('messages: contains no model input', 400)
-	const tools: OpenAI.Responses.Tool[] = []
-	for (const [index, sourceTool] of (request.tools ?? []).entries()) {
-		const tool = responseTool(sourceTool, index)
-		if (!tool.ok) return tool
-		tools.push(tool.value)
-	}
-	const choice = toolChoice(request)
-	if (!choice.ok) return choice
 	const requestedModel =
 		options.modelOverride !== undefined && options.modelOverride.length > 0
 			? options.modelOverride
 			: request.model
-	const format = request.output_config?.format
-	const translated: OpenAI.Responses.ResponseCreateParamsStreaming = {
-		include: ['reasoning.encrypted_content', 'web_search_call.action.sources'],
+	return ok({
+		effort: effort.value,
 		input,
 		instructions: instructions.value,
 		model: resolveModel(requestedModel),
-		parallel_tool_calls:
-			request.tool_choice === undefined ||
-			request.tool_choice.type === 'none' ||
-			request.tool_choice.disable_parallel_tool_use !== true,
-		reasoning: { effort: effort.value, summary: 'concise' },
-		...(request.service_tier === 'standard_only' ? { service_tier: 'default' as const } : {}),
-		prompt_cache_key: promptCacheKey(resolveModel(requestedModel), instructions.value, tools),
-		store: false,
-		stream: true,
-		...(format === undefined || format === null
-			? {}
-			: {
-					text: {
-						format: {
-							name: 'anthropic_output',
-							schema: format.schema,
-							strict: true,
-							type: 'json_schema',
-						},
-					},
-				}),
-		tool_choice: choice.value,
-		...(tools.length === 0 ? {} : { tools }),
-	}
-	return ok(translated)
+	})
 }
 
-export { decodeReasoning, encodeReasoning }
+export { decodeReasoning, encodeDiscardedReasoning, encodeReasoning }

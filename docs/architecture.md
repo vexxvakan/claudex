@@ -1,96 +1,153 @@
 # Architecture
 
-## Settled contract
+## Process boundary
 
-- Claude Code is the client and sends Anthropic `POST /v1/messages` requests to a
-  local `ANTHROPIC_BASE_URL`.
-- The proxy always requests `stream: true` from the Codex Responses endpoint because
-  the current subscription backend rejects non-streaming Responses requests.
-- The subscription backend also rejects the public Responses `max_output_tokens` field;
-  `max_tokens` is validated at the Anthropic boundary but is not emitted upstream.
-- The upstream endpoint is `https://chatgpt.com/backend-api/codex/responses`.
-- Upstream authentication is loaded from `$CODEX_HOME/auth.json`, with a fallback to
-  `$HOME/.codex/auth.json`, and uses the `tokens.access_token` and `tokens.account_id`
-  fields. Refresh uses the current Codex OAuth endpoint and client ID when a token is
-  expired or receives a 401.
-- Native Claude pass-through authentication is loaded from the configured Claude
-  credential file. Expired Claude OAuth access tokens are refreshed with the stored
-  refresh token before a request or once after an upstream 401, and rotated credentials
-  are persisted atomically.
-- Server startup discovers the public OAuth client IDs from the `claude` and `codex`
-  commands resolved on `PATH` and stores only those IDs in
-  `$HOME/.claudex/config.json`. A failed rediscovery uses the last valid saved value;
-  first startup fails when either ID cannot be discovered. No OAuth client ID is
-  compiled into Claudex.
-- Anthropic streaming follows the documented `message_start`, content block,
-  `message_delta`, and `message_stop` sequence using the pinned Anthropic SDK event
-  types. Tool calls stream as `tool_use` blocks with partial JSON deltas. Refusals,
-  incomplete responses, failures, hosted-tool blocks, citations, and complete usage
-  objects are translated rather than silently discarded.
-- OpenAI reasoning summary and reasoning-text deltas stream as Anthropic `thinking`
-  blocks before text or tool blocks. If the upstream model elects not to expose a
-  reasoning summary, no synthetic thinking block is emitted. The complete OpenAI
-  reasoning item is encoded in a versioned opaque Anthropic signature and reconstructed
-  when Claude Code sends the thinking block back in later history.
-- The Bun request idle timeout is disabled per request so a quiet upstream reasoning
-  stream can remain open beyond Bun's ten-second default.
-- Claude Code compatibility includes system-role history messages, adaptive/disabled
-  thinking, the CLI's `xhigh` effort value, assistant `output_text` history, and
-  `fc_` function-call history IDs required by the subscription endpoint.
-- The local endpoint accepts the bearer value Claude Code sends through
-  `ANTHROPIC_AUTH_TOKEN`; `local` is sufficient for loopback use. The proxy rejects
-  missing or invalid local auth rather than accidentally exposing the subscription.
-- Tool execution remains Claude Code's responsibility. The proxy translates tool
-  definitions, tool-use blocks, and tool results; it never executes model-supplied
-  commands.
-- The pinned `@anthropic-ai/sdk` and `openai` declarations own provider request,
-  response, content-block, tool, and stream-event shapes. Claudex keeps only internal
-  accumulator state and shallow runtime checks at JSON/SSE trust boundaries.
-- Proven request mappings include text, images, PDF/plain-text files, structured JSON
-  output, mid-conversation system instructions, generic and deferred function tools,
-  current web search, server tool search, tool-choice controls, and parallel-tool
-  controls. Requests also set a deterministic `prompt_cache_key` for the resolved
-  model, translated instructions, and translated tool definitions so Codex can
-  reuse the stable prompt prefix across conversation turns.
-- Unsupported or observably lossy Anthropic semantics return HTTP 400 with an
-  Anthropic `invalid_request_error` whose message starts with the SDK-shaped field
-  path. Sampling controls, custom stop sequences, provider cache controls, inference
-  geography, unsupported hosted tools, and untranslatable content variants are never
-  silently dropped. Claude Code's `metadata.user_id` and system cache breakpoints are
-  accepted at the Anthropic boundary and omitted because this Codex route does not
-  support their Anthropic representations; Codex caching is requested separately
-  with the deterministic request key.
+- Claude Code remains the agent, UI, permission surface, and executor for every
+  client-defined tool.
+- Native Claude models pass through the Anthropic SDK unchanged.
+- GPT models use one supervised `codex app-server --stdio` child per Claudex process.
+  The exact `@openai/codex@0.144.5` dependency supplies the native executable; no
+  installed `codex` command or direct Codex credential parser is used.
+- Development resolves the platform package under `node_modules`. `bun run build`
+  atomically copies the same native executable beside the compiled Claudex binary.
+- Claudex completes JSON-RPC `initialize` with experimental APIs and `account/read`
+  before opening its HTTP listener. An unexpected child exit stops Claudex.
+- App-server owns Codex authentication, token refresh, rollouts, and context. It uses
+  the existing `CODEX_HOME`; Claudex never reads or logs Codex credentials.
+- Token-count requests use `gpt-tokenizer`'s `o200k_base` encoding over a deterministic
+  serialization of messages, system instructions, thinking configuration, tool choice,
+  and tools. BPE counting is exact for that serialization, but the result remains a
+  preflight estimate because it cannot reproduce Codex's private request framing. It is
+  never used for billing or completed-turn accounting. The path makes no Anthropic
+  request and never creates or resumes an app-server thread.
 
-## Backend limits
+## Thread context
 
-- No WebSocket implementation: Claude Code's documented gateway contract is HTTP
-  Messages/SSE, and the upstream Responses stream is sufficient for this boundary.
-- No compatibility fallback to Chat Completions: the Codex subscription route is a
-  Responses endpoint and the request contract is explicit.
-- No external dependency for validation or results. The boundary uses narrow local
-  result types so this small proxy does not need a runtime dependency tree.
-- Anthropic `max_tokens` is required and validated, but cannot be enforced upstream:
-  the live Codex backend rejects the public Responses `max_output_tokens` field.
-- The backend accepts current web search and server tool search, but rejects code
-  interpreter, shell/local shell, apply patch, explicit prompt cache controls,
-  metadata, sampling controls, and several public Responses request fields. The
-  adapter omits Claude Code's `metadata.user_id` and Anthropic cache annotations,
-  while sending Codex's `prompt_cache_key`.
-- Anthropic document citation configuration, search-result input, tool references in
-  generic function output, and provider-specific execution-result blocks have no
-  observably equivalent Codex contract and therefore fail explicitly. Anthropic
-  `tool_result.is_error` is accepted and omitted because Codex function outputs have
-  no typed error flag; the returned tool content remains available to the model.
+- Anthropic Messages SSE streams one response. Tool results arrive in a later HTTP
+  POST, so Claudex keeps the matching app-server dynamic-tool RPC pending between
+  requests.
+- A private registry under `~/.claudex` maps normalized transcript lineage to Codex
+  thread IDs. Transcript and scope values are HMAC hashes; prompts, tool arguments,
+  results, metadata values, and credentials are never persisted.
+- Registry files use mode `0600`, their directory uses `0700`, and writes are atomic.
+  Malformed state is quarantined. Records expire after 30 idle days and are capped at
+  256 roots.
+- A pending tool-use ID is authoritative. Otherwise continuation requires an exact
+  normalized transcript prefix and matching model, instruction, and tool scope.
+  Ordinary Claude subagents therefore receive independent roots instead of inferred
+  parent forks.
+- New roots inject typed prior Responses items with `thread/inject_items` and start
+  only the current user turn. Persisted roots use `thread/resume`, retaining native
+  Codex context across Claudex restarts.
+- Claude Code `--fork-session --reply-on-resume` may submit inherited history ending
+  in a completed assistant `tool_use` and user `tool_result` exchange without adding
+  another user prompt. When the terminal result-only turn exactly matches every tool
+  call in the immediately preceding assistant turn, Claudex seeds the complete exchange
+  and starts a synthetic continuation turn. Non-adjacent, partial, or unpaired results
+  retain the normal 409 response.
+- One turn may be active per root. Different roots and Claude subagents may run
+  concurrently through the shared child.
+- `thread/start` and `thread/resume` auto-subscribe the app-server connection. Claudex
+  keeps that subscription while a turn is running or suspended on Claude Code tools,
+  then sends `thread/unsubscribe` after every terminal completion or failed turn start.
+  App-server keeps unsubscribed threads warm for its idle window and unloads them later;
+  the next Claude request uses `thread/resume` to rejoin the same persisted context.
+  `thread/unsubscribe` is therefore lifecycle release, not conversation deletion.
 
-## Risks
+## Tool bridge
 
-- The Codex subscription route is not the public OpenAI API and can change without
-  notice. The live smoke command is therefore a required release check, not a test
-  fixture.
-- Claude Code and both SDKs may add protocol variants. Unknown request blocks/tools
-  fail explicitly at their path; unknown upstream success events are ignored only when
-  they carry no output item, while unknown output items terminate as upstream mapping
-  errors.
-- Opaque reasoning signatures are Claudex-specific. Their version prefix and payload
-  validation are part of the adapter contract and must remain backward-compatible
-  when the encoding evolves.
+- Claude tools are registered as app-server dynamic tools. Codex shell, patch,
+  environment, and multi-agent execution are disabled at the child or thread boundary.
+  App-server inherits web-search policy from the effective user and project
+  `CODEX_HOME` configuration; Claudex does not override it.
+- Before each new or resumed model turn, Claudex refreshes effective Codex config.
+  App connectors and local/remote plugins are disabled as features, and every effective
+  `plugins` and `mcp_servers` entry is overridden with `enabled: false` in both
+  `thread/start` and `thread/resume`. Launch-time feature flags alone are insufficient:
+  Codex can still materialize plugin MCP servers while reporting the plugin feature
+  disabled. This per-entry thread isolation prevents one plugin process set from being
+  leaked for every Claude conversation while preserving the user's web-search mode.
+- Anthropic BM25 tool-search declarations activate Codex's native discovery path.
+  Custom tools marked `defer_loading: true` are registered under the synthetic
+  `claude_tools` namespace and omitted from the ordinary model-facing list until
+  discovered. Eager tools remain top-level. Anthropic regex discovery fails explicitly
+  because substituting Codex BM25 would change its semantics.
+- Claude Code's own `ToolSearch` is a client tool, not the hosted Anthropic BM25 tool.
+  Claude Code disables it automatically for a custom `ANTHROPIC_BASE_URL`, so users
+  explicitly enable it with `ENABLE_TOOL_SEARCH=true`. Claudex preserves returned
+  `tool_reference` blocks, registers one stable `claude_tool` dispatcher with Codex,
+  and permits only names both referenced by ToolSearch and defined by Claude Code in
+  the continuation request. App-server dynamic tools remain fixed for the thread.
+- Claudex reads the effective layered Codex configuration with app-server `config/read`
+  and does not override `web_search`. When the exact mode is `disabled`, instructions
+  route search through Claude Code's discovered `WebSearch` client tool and its normal
+  permission UI. The resulting nested hosted-search Messages request is sent through
+  the existing Claude OAuth client on Haiku after removing GPT-only effort and beta
+  fields. This fallback consumes Claude subscription or API allowance.
+- App-server serializes ordinary dynamic-tool handlers. Claudex does not pretend that
+  setting a parallel flag changes this.
+- Claudex also registers one reserved structured tool, `claude_parallel`. Instructions
+  tell Codex's shipped code-mode `exec` tool to call it once with a `calls` array when
+  two or more client tools are independent.
+- One `claude_parallel` RPC expands into multiple Anthropic `tool_use` blocks in the
+  same response. Claude Code executes them concurrently and sends all `tool_result`
+  blocks in its next POST. Claudex validates every child against the registered tools,
+  aggregates ordered labeled text/images and per-child error status, and resolves the
+  one pending app-server RPC.
+- A direct dynamic call still emits one tool block. Model bypass of the aggregate path
+  remains serialized. Claudex never parses or executes the arbitrary JavaScript source
+  accepted by Codex code mode.
+
+## Streaming and failures
+
+- App-server agent-message deltas map to Anthropic text blocks. Dynamic calls map to
+  complete `tool_use` input deltas. Token notifications map to redacted runtime usage
+  logs and final Anthropic usage.
+- App-server `tokenUsage.last` maps to each Anthropic response so Claude Code sees the
+  latest completion's context occupancy. The delta of cumulative `tokenUsage.total`
+  across the whole Codex turn remains separate and authoritative for cost accounting.
+  Mixing those two views causes cached input to be counted once per tool-loop
+  completion and can falsely exceed the model context window.
+- Streaming requests receive Anthropic SSE; non-streaming requests receive a complete
+  Anthropic Message assembled from the same turn.
+- Downstream cancellation sends `turn/interrupt`. No visible output or tool effect is
+  replayed automatically.
+- JSON-RPC errors and model failures become sanitized Anthropic errors. Raw JSON-RPC
+  payloads, prompts, identifiers, tool content, rollout paths, and credentials do not
+  enter logs or client errors.
+- Runtime events use a small local formatter. The default output has RFC 3339 timestamps,
+  severity icons, category-specific colors, and a compact event header. Structured fields
+  render as a syntax-highlighted, two-space-indented tree below it.
+  `CLAUDEX_LOG_FORMAT=json` selects JSON lines for machine consumers; `NO_COLOR=1` removes
+  ANSI escapes without changing the multiline layout.
+- Runtime fields include request dimensions, child lifecycle, HMAC-shortened thread
+  IDs, thread start/resume, dynamic-tool suspend/resume and parallel count, thread
+  unsubscribe, disabled plugin/MCP counts, input/output/cache tokens, cache-hit status,
+  and estimated cost. Request bodies, prompts, tool arguments and results, raw upstream
+  identifiers, and credentials are excluded before the logger boundary.
+
+## Constraints
+
+- The dynamic-tool and history-injection methods are experimental. The exact Codex
+  package pin, narrow runtime validation, focused fake-process tests, and real Claude
+  Code TTY proof are release requirements.
+- Anthropic has no documented conversation ID at this boundary. Correct continuation
+  therefore depends on normalized transcript lineage plus tool-use IDs.
+- Direct dynamic calls remain serial. Parallel execution requires the model to select
+  the instructed `claude_parallel` aggregate.
+- Provider-hosted tool mappings must fail explicitly when app-server cannot represent
+  them losslessly.
+- Anthropic message usage cannot carry a caller-supplied price or total cost. Claude
+  Code calculates dollars from its own known-model table and treats gateway `gpt-*`
+  identities as unknown. Claudex therefore does not spoof Claude model ids or rescale
+  token counters. Instead, the model catalog holds structured input, cached-input,
+  output, and long-context rates. Completed turns are priced from app-server cumulative
+  thread-usage deltas and accumulated in process memory.
+- `GET /v1/claudex/usage` uses the same bearer or API-key authentication as the
+  Messages endpoint and exposes only aggregate token and estimated-cost fields for a
+  local status-line consumer. It never exposes prompts, tool arguments, thread IDs, or
+  credentials. The accumulator resets when Claudex restarts and represents
+  API-equivalent model-card estimates, not Codex subscription billing.
+- Anthropic hosted web search is not a standalone search endpoint. The disabled-Codex
+  fallback therefore requires a separate Haiku Messages turn, while Claude Code
+  remains responsible for permission and result handling.

@@ -5,18 +5,19 @@
 	"description": "Anthropic Messages proxy backed by a local Codex subscription",
 	"type": "module",
 	"scripts": {
-		"build": "bun run check && bun build ./src/main.ts --compile --outfile dist/claudex",
+		"build": "bun run check && bun run scripts/build.ts",
 		"check": "tsc --noEmit",
 		"dev": "bun run src/main.ts",
 		"fmt": "oxfmt .",
 		"fmt:check": "oxfmt --check .",
 		"lint": "oxlint src",
 		"start": "bun run src/main.ts",
-		"test": "bun test",
-		"typecheck": "tsc --noEmit"
+		"test": "bun test"
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "0.111.0",
+		"@openai/codex": "0.144.5",
+		"gpt-tokenizer": "3.4.0",
 		"openai": "6.47.0"
 	},
 	"devDependencies": {

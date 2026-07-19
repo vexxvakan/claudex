@@ -1,14 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk'
 
 import { type Result, fail, ok } from './result.ts'
-
-interface RecordValue {
-	readonly [key: string]: unknown
-}
-
-function isRecord(value: unknown): value is RecordValue {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
+import { isRecord } from './value.ts'
 
 export function parseAnthropicRequest(value: unknown): Result<Anthropic.MessageCreateParams> {
 	if (!isRecord(value)) {
@@ -31,4 +24,17 @@ export function parseAnthropicRequest(value: unknown): Result<Anthropic.MessageC
 		return fail('stream must be a boolean', 400)
 	}
 	return ok(value as unknown as Anthropic.MessageCreateParams)
+}
+
+export function parseTokenCountRequest(value: unknown): Result<Anthropic.MessageCountTokensParams> {
+	if (!isRecord(value)) {
+		return fail('request body must be a JSON object', 400)
+	}
+	if (typeof value.model !== 'string' || value.model.length === 0) {
+		return fail('model must be a non-empty string', 400)
+	}
+	if (!Array.isArray(value.messages) || value.messages.length === 0) {
+		return fail('messages must not be empty', 400)
+	}
+	return ok(value as unknown as Anthropic.MessageCountTokensParams)
 }

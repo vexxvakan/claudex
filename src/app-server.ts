@@ -1,0 +1,384 @@
+import { createRequire } from 'node:module'
+import { basename, dirname, join } from 'node:path'
+
+import { type Result, fail, ok } from './result.ts'
+import { isRecord } from './value.ts'
+
+type JsonRpcId = number | string
+type NotificationHandler = (params: unknown) => void
+type RequestHandler = (params: unknown) => unknown | Promise<unknown>
+export type WebSearchMode = 'cached' | 'disabled' | 'indexed' | 'live'
+
+interface JsonRpcError {
+	readonly code: number
+	readonly message: string
+}
+
+interface PendingRequest {
+	readonly reject: (error: Error) => void
+	readonly resolve: (value: unknown) => void
+}
+
+export interface AppServerProcess {
+	readonly exited: Promise<number>
+	readonly stderr: ReadableStream<Uint8Array> | number | null
+	readonly stdout: ReadableStream<Uint8Array>
+	readonly stdin: {
+		end(): void
+		write(value: string): number
+	}
+	kill(signal?: number | NodeJS.Signals): void
+}
+
+export interface AppServerOptions {
+	readonly executable?: string
+	readonly spawn?: (command: readonly string[]) => AppServerProcess
+	readonly onExit?: (code: number) => void
+	readonly onStderr?: (line: string) => void
+}
+
+export interface AppServerClient {
+	readonly exited: Promise<number>
+	readonly threadIsolation: ThreadIsolation
+	readonly webSearchMode: WebSearchMode | undefined
+	close(): Promise<void>
+	notify(method: string, params?: unknown): void
+	onNotification(method: string, handler: NotificationHandler): () => void
+	onRequest(method: string, handler: RequestHandler): () => void
+	refreshConfig(cwd: string): Promise<void>
+	request<T>(method: string, params?: unknown): Promise<T>
+}
+
+export interface ThreadIsolation {
+	readonly mcpServers: Readonly<Record<string, { readonly enabled: false }>>
+	readonly plugins: Readonly<Record<string, { readonly enabled: false }>>
+}
+
+function platformPackage(): { readonly name: string; readonly triple: string } | undefined {
+	const key = `${process.platform}-${process.arch}`
+	const targets: Record<string, { readonly name: string; readonly triple: string }> = {
+		'darwin-arm64': {
+			name: '@openai/codex-darwin-arm64',
+			triple: 'aarch64-apple-darwin',
+		},
+		'darwin-x64': {
+			name: '@openai/codex-darwin-x64',
+			triple: 'x86_64-apple-darwin',
+		},
+		'linux-arm64': {
+			name: '@openai/codex-linux-arm64',
+			triple: 'aarch64-unknown-linux-musl',
+		},
+		'linux-x64': {
+			name: '@openai/codex-linux-x64',
+			triple: 'x86_64-unknown-linux-musl',
+		},
+		'win32-arm64': {
+			name: '@openai/codex-win32-arm64',
+			triple: 'aarch64-pc-windows-msvc',
+		},
+		'win32-x64': {
+			name: '@openai/codex-win32-x64',
+			triple: 'x86_64-pc-windows-msvc',
+		},
+	}
+	return targets[key]
+}
+
+export function resolveCodexExecutable(): Result<string> {
+	const sidecar = join(
+		dirname(process.execPath),
+		process.platform === 'win32' ? 'codex.exe' : 'codex',
+	)
+	if (basename(process.execPath).startsWith('claudex') && Bun.file(sidecar).size > 0) {
+		return ok(sidecar)
+	}
+	const target = platformPackage()
+	if (target === undefined)
+		return fail(`Codex does not support ${process.platform}-${process.arch}`)
+	try {
+		const require = createRequire(import.meta.url)
+		const manifest = require.resolve(`${target.name}/package.json`)
+		return ok(
+			join(
+				dirname(manifest),
+				'vendor',
+				target.triple,
+				'bin',
+				process.platform === 'win32' ? 'codex.exe' : 'codex',
+			),
+		)
+	} catch (error) {
+		return fail('Bundled Codex executable is unavailable', 500, error)
+	}
+}
+
+function defaultSpawn(command: readonly string[]): AppServerProcess {
+	return Bun.spawn({
+		cmd: [...command],
+		stderr: 'pipe',
+		stdin: 'pipe',
+		stdout: 'pipe',
+	}) as AppServerProcess
+}
+
+function parseError(value: unknown): JsonRpcError | undefined {
+	if (!isRecord(value) || typeof value.code !== 'number' || typeof value.message !== 'string') {
+		return undefined
+	}
+	return { code: value.code, message: value.message }
+}
+
+class Connection implements AppServerClient {
+	readonly exited: Promise<number>
+	threadIsolation: ThreadIsolation = { mcpServers: {}, plugins: {} }
+	webSearchMode: WebSearchMode | undefined
+	readonly #notifications = new Map<string, Set<NotificationHandler>>()
+	readonly #pending = new Map<JsonRpcId, PendingRequest>()
+	readonly #process: AppServerProcess
+	readonly #requests = new Map<string, RequestHandler>()
+	#closed = false
+	#nextId = 1
+
+	constructor(process: AppServerProcess, options: AppServerOptions) {
+		this.#process = process
+		this.exited = process.exited.then((code) => {
+			const expected = this.#closed
+			this.#closed = true
+			for (const pending of this.#pending.values()) {
+				pending.reject(new Error('Codex app-server exited'))
+			}
+			this.#pending.clear()
+			if (!expected) options.onExit?.(code)
+			return code
+		})
+		void this.#readStdout()
+		if (process.stderr instanceof ReadableStream) {
+			void this.#readLines(process.stderr, (line) => options.onStderr?.(line))
+		}
+	}
+
+	request<T>(method: string, params?: unknown): Promise<T> {
+		if (this.#closed) return Promise.reject(new Error('Codex app-server is closed'))
+		const id = this.#nextId
+		this.#nextId += 1
+		return new Promise<T>((resolve, reject) => {
+			this.#pending.set(id, {
+				reject,
+				resolve: (value) => resolve(value as T),
+			})
+			this.#write({ id, method, ...(params === undefined ? {} : { params }) })
+		})
+	}
+
+	notify(method: string, params?: unknown): void {
+		this.#write({ method, ...(params === undefined ? {} : { params }) })
+	}
+
+	onNotification(method: string, handler: NotificationHandler): () => void {
+		const handlers = this.#notifications.get(method) ?? new Set()
+		handlers.add(handler)
+		this.#notifications.set(method, handlers)
+		return () => handlers.delete(handler)
+	}
+
+	onRequest(method: string, handler: RequestHandler): () => void {
+		if (this.#requests.has(method)) throw new Error(`Handler already registered for ${method}`)
+		this.#requests.set(method, handler)
+		return () => this.#requests.delete(method)
+	}
+
+	async refreshConfig(cwd: string): Promise<void> {
+		const config = await this.request<unknown>('config/read', {
+			cwd,
+			includeLayers: false,
+		})
+		if (!isRecord(config) || !isRecord(config.config)) {
+			throw new Error('Invalid Codex config response')
+		}
+		const webSearchMode = config.config.web_search
+		if (
+			webSearchMode !== null &&
+			webSearchMode !== undefined &&
+			webSearchMode !== 'cached' &&
+			webSearchMode !== 'disabled' &&
+			webSearchMode !== 'indexed' &&
+			webSearchMode !== 'live'
+		) {
+			throw new Error('Invalid Codex web search mode')
+		}
+		this.webSearchMode = webSearchMode ?? undefined
+		this.threadIsolation = {
+			mcpServers: disabledEntries(config.config.mcp_servers),
+			plugins: disabledEntries(config.config.plugins),
+		}
+	}
+
+	async close(): Promise<void> {
+		if (this.#closed) return
+		this.#closed = true
+		this.#process.stdin.end()
+		const code = await Promise.race([
+			this.exited,
+			Bun.sleep(2_000).then(() => {
+				this.#process.kill()
+				return this.exited
+			}),
+		])
+		await code
+	}
+
+	#write(value: unknown): void {
+		if (this.#closed) throw new Error('Codex app-server is closed')
+		this.#process.stdin.write(`${JSON.stringify(value)}\n`)
+	}
+
+	async #readLines(
+		stream: ReadableStream<Uint8Array>,
+		handle: (line: string) => void | Promise<void>,
+	): Promise<void> {
+		const reader = stream.getReader()
+		const decoder = new TextDecoder()
+		let buffer = ''
+		try {
+			while (true) {
+				// Stream framing is ordered; reading or handling lines in parallel would corrupt JSON-RPC.
+				// oxlint-disable-next-line no-await-in-loop
+				const { done, value } = await reader.read()
+				buffer += decoder.decode(value, { stream: !done })
+				let newline = buffer.indexOf('\n')
+				while (newline >= 0) {
+					const line = buffer.slice(0, newline).trim()
+					buffer = buffer.slice(newline + 1)
+					if (line.length > 0) {
+						// oxlint-disable-next-line no-await-in-loop
+						await handle(line)
+					}
+					newline = buffer.indexOf('\n')
+				}
+				if (done) {
+					if (buffer.trim().length > 0) {
+						// oxlint-disable-next-line no-await-in-loop
+						await handle(buffer.trim())
+					}
+					return
+				}
+			}
+		} finally {
+			reader.releaseLock()
+		}
+	}
+
+	async #readStdout(): Promise<void> {
+		try {
+			await this.#readLines(this.#process.stdout, (line) => this.#handleLine(line))
+		} catch {
+			if (!this.#closed) this.#process.kill()
+		}
+	}
+
+	#handleLine(line: string): void {
+		const message: unknown = JSON.parse(line)
+		if (!isRecord(message)) throw new Error('Invalid JSON-RPC message')
+		if ('id' in message && ('result' in message || 'error' in message) && !('method' in message)) {
+			const id = message.id
+			if (typeof id !== 'number' && typeof id !== 'string') {
+				throw new Error('Invalid JSON-RPC response id')
+			}
+			const pending = this.#pending.get(id)
+			if (pending === undefined) throw new Error('Unknown JSON-RPC response id')
+			this.#pending.delete(id)
+			const error = parseError(message.error)
+			if (error !== undefined) {
+				pending.reject(
+					new Error(`Codex app-server request failed (${error.code}): ${error.message}`),
+				)
+			} else {
+				pending.resolve(message.result)
+			}
+			return
+		}
+		if (typeof message.method !== 'string') throw new Error('Invalid JSON-RPC method')
+		if ('id' in message) {
+			const id = message.id
+			if (typeof id !== 'number' && typeof id !== 'string') {
+				throw new Error('Invalid JSON-RPC request id')
+			}
+			const handler = this.#requests.get(message.method)
+			if (handler === undefined) {
+				this.#write({
+					error: { code: -32601, message: 'Method not found' },
+					id,
+				})
+				return
+			}
+			void Promise.resolve()
+				.then(() => handler(message.params))
+				.then((result) => this.#write({ id, result }))
+				.catch(() => {
+					this.#write({
+						error: { code: -32603, message: 'Client tool failed' },
+						id,
+					})
+				})
+			return
+		}
+		for (const handler of this.#notifications.get(message.method) ?? []) {
+			handler(message.params)
+		}
+	}
+}
+
+function disabledEntries(value: unknown): Readonly<Record<string, { readonly enabled: false }>> {
+	if (!isRecord(value)) return {}
+	return Object.fromEntries(Object.keys(value).map((name) => [name, { enabled: false }]))
+}
+
+export async function startAppServer(
+	options: AppServerOptions = {},
+): Promise<Result<AppServerClient>> {
+	const resolved =
+		options.executable === undefined ? resolveCodexExecutable() : ok(options.executable)
+	if (!resolved.ok) return resolved
+	const process = (options.spawn ?? defaultSpawn)([
+		resolved.value,
+		'app-server',
+		'--stdio',
+		'-c',
+		'analytics.enabled=false',
+		'-c',
+		'project_doc_max_bytes=0',
+		'--disable',
+		'shell_tool',
+		'--disable',
+		'unified_exec',
+		'--disable',
+		'apply_patch_freeform',
+		'--disable',
+		'apps',
+		'--disable',
+		'plugins',
+		'--disable',
+		'remote_plugin',
+	])
+	const client = new Connection(process, options)
+	try {
+		await client.request('initialize', {
+			capabilities: { experimentalApi: true },
+			clientInfo: { name: 'claudex', title: 'Claudex', version: '0.1.0' },
+		})
+		client.notify('initialized')
+		const account = await client.request<{ readonly account: unknown }>('account/read', {
+			refreshToken: false,
+		})
+		if (!isRecord(account) || account.account === null || account.account === undefined) {
+			await client.close()
+			return fail('Codex app-server has no authenticated account', 401)
+		}
+		await client.refreshConfig(globalThis.process.cwd())
+		return ok(client)
+	} catch (error) {
+		await client.close().catch(() => undefined)
+		return fail('Unable to initialize Codex app-server', 502, error)
+	}
+}

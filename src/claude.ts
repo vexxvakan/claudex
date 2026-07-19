@@ -1,8 +1,8 @@
-import { chmod, rename, unlink } from 'node:fs/promises'
-
 import Anthropic from '@anthropic-ai/sdk'
 
+import { writePrivateJson } from './private-file.ts'
 import { type Result, fail, ok } from './result.ts'
+import { isRecord, nonEmpty } from './value.ts'
 
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
 const DEFAULT_REFRESH_ENDPOINT = 'https://platform.claude.com/v1/oauth/token'
@@ -38,28 +38,25 @@ type LoadedCredential =
 
 export type ClaudeFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
+export interface ClaudeClientOptions {
+	readonly baseURL?: string
+	readonly credential?: ClaudeCredential
+	readonly credentialsPath?: string
+	readonly fetcher?: ClaudeFetcher
+	readonly refreshEndpoint?: string
 }
 
-function credentialsPath(): string {
-	const configured = Bun.env.CLAUDEX_ANTHROPIC_AUTH_FILE
-	if (configured !== undefined && configured.length > 0) {
-		return configured
-	}
-	const configDirectory = Bun.env.CLAUDE_CONFIG_DIR
-	if (configDirectory !== undefined && configDirectory.length > 0) {
-		return `${configDirectory}/.credentials.json`
-	}
-	const home = Bun.env.HOME === undefined || Bun.env.HOME.length === 0 ? '/root' : Bun.env.HOME
-	return `${home}/.claude/.credentials.json`
+function defaultCredentialsPath(): string {
+	const configured = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_AUTH_FILE)
+	if (configured !== undefined) return configured
+	const configDirectory = nonEmpty(Bun.env.CLAUDE_CONFIG_DIR)
+	return configDirectory === undefined
+		? `${nonEmpty(Bun.env.HOME) ?? '/root'}/.claude/.credentials.json`
+		: `${configDirectory}/.credentials.json`
 }
 
-function baseURL(): string {
-	const configured = Bun.env.CLAUDEX_ANTHROPIC_BASE_URL
-	if (configured === undefined || configured.length === 0) {
-		return DEFAULT_ANTHROPIC_BASE_URL
-	}
+function normalizeBaseURL(configured: string | undefined): string {
+	if (configured === undefined) return DEFAULT_ANTHROPIC_BASE_URL
 	const normalized = configured.replace(/\/+$/, '')
 	const withoutMessages = normalized.endsWith('/messages')
 		? normalized.slice(0, -'/messages'.length)
@@ -67,7 +64,7 @@ function baseURL(): string {
 	return withoutMessages.endsWith('/v1') ? withoutMessages.slice(0, -'/v1'.length) : withoutMessages
 }
 
-function parseOAuthFile(value: unknown): Result<ClaudeCredential> {
+export function parseOAuthFile(value: unknown): Result<ClaudeCredential> {
 	if (!isRecord(value) || !isRecord(value.claudeAiOauth)) {
 		return fail('Claude subscription credentials are missing', 502)
 	}
@@ -78,16 +75,13 @@ function parseOAuthFile(value: unknown): Result<ClaudeCredential> {
 	return ok({ authToken: accessToken })
 }
 
-function readCredential(): Promise<Result<LoadedCredential>> {
-	const apiKey = Bun.env.CLAUDEX_ANTHROPIC_API_KEY
-	if (apiKey !== undefined && apiKey.length > 0) {
-		return Promise.resolve(ok({ credential: { apiKey }, source: 'environment' }))
+function readCredential(
+	path: string,
+	environmentCredential: ClaudeCredential | undefined,
+): Promise<Result<LoadedCredential>> {
+	if (environmentCredential !== undefined) {
+		return Promise.resolve(ok({ credential: environmentCredential, source: 'environment' }))
 	}
-	const accessToken = Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN
-	if (accessToken !== undefined && accessToken.length > 0) {
-		return Promise.resolve(ok({ credential: { authToken: accessToken }, source: 'environment' }))
-	}
-	const path = credentialsPath()
 	return Bun.file(path)
 		.json()
 		.then((value: unknown): Result<LoadedCredential> => {
@@ -121,22 +115,17 @@ function expiresSoon(credential: LoadedCredential): boolean {
 }
 
 function persistCredential(path: string, value: CredentialFile): Promise<Result<void>> {
-	const tempPath = `${path}.${process.pid}.tmp`
-	return Bun.write(tempPath, `${JSON.stringify(value)}\n`)
-		.then(() => chmod(tempPath, 0o660))
-		.then(() => rename(tempPath, path))
-		.then(() => ok(undefined))
-		.catch((error: unknown) =>
-			unlink(tempPath)
-				.catch(() => undefined)
-				.then(() => fail('Unable to persist refreshed Claude credentials', 500, error)),
-		)
+	return writePrivateJson(path, value, {
+		error: 'Unable to persist refreshed Claude credentials',
+		mode: 0o660,
+	})
 }
 
 function refreshCredential(
 	loaded: LoadedCredential,
 	clientId: string,
 	fetcher: ClaudeFetcher,
+	endpoint: string,
 ): Promise<Result<LoadedCredential>> {
 	if (loaded.source !== 'file' || loaded.refreshToken === undefined) {
 		return Promise.resolve(
@@ -147,19 +136,15 @@ function refreshCredential(
 	if (loaded.refreshTokenExpiresAt !== undefined && loaded.refreshTokenExpiresAt <= Date.now()) {
 		return Promise.resolve(fail('Claude refresh token is expired; re-authenticate', 502))
 	}
-	const endpoint = Bun.env.CLAUDEX_ANTHROPIC_REFRESH_TOKEN_URL_OVERRIDE
-	return fetcher(
-		endpoint === undefined || endpoint.length === 0 ? DEFAULT_REFRESH_ENDPOINT : endpoint,
-		{
-			body: JSON.stringify({
-				client_id: clientId,
-				grant_type: 'refresh_token',
-				refresh_token: currentRefreshToken,
-			}),
-			headers: { accept: 'application/json', 'content-type': 'application/json' },
-			method: 'POST',
-		},
-	)
+	return fetcher(endpoint, {
+		body: JSON.stringify({
+			client_id: clientId,
+			grant_type: 'refresh_token',
+			refresh_token: currentRefreshToken,
+		}),
+		headers: { accept: 'application/json', 'content-type': 'application/json' },
+		method: 'POST',
+	})
 		.then((response) => {
 			if (!response.ok) {
 				return fail(`Claude token refresh failed with HTTP ${response.status}`, 502)
@@ -210,9 +195,13 @@ function refreshCredential(
 		.catch((error: unknown) => fail('Claude token refresh request failed', 502, error))
 }
 
-function normalizeModel(params: Anthropic.MessageCreateParams): Anthropic.MessageCreateParams {
+function errorStatus(error: unknown): number | undefined {
+	return isRecord(error) && typeof error.status === 'number' ? error.status : undefined
+}
+
+function normalizeModel<T extends { readonly model: string }>(params: T): T {
 	const model = nativeModelAliases[params.model]
-	return model === undefined ? params : { ...params, model }
+	return model === undefined ? params : ({ ...params, model } as T)
 }
 
 function defaultHeaders(incoming: Headers, credential: ClaudeCredential): Record<string, string> {
@@ -237,17 +226,34 @@ export interface ClaudeClient {
 	) => Promise<Result<Response>>
 }
 
-export function createClaudeClient(clientId: string, fetcher: ClaudeFetcher = fetch): ClaudeClient {
+export function createClaudeClient(
+	clientId: string,
+	options: ClaudeClientOptions = {},
+): ClaudeClient {
+	const apiKey = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_API_KEY)
+	const accessToken = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN)
+	const environmentCredential =
+		options.credential ??
+		(apiKey === undefined
+			? accessToken === undefined
+				? undefined
+				: { authToken: accessToken }
+			: { apiKey })
+	const credentialsPath = options.credentialsPath ?? defaultCredentialsPath()
+	const baseURL = normalizeBaseURL(options.baseURL ?? nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_BASE_URL))
+	const fetcher = options.fetcher ?? fetch
+	const refreshEndpoint =
+		options.refreshEndpoint ??
+		nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_REFRESH_TOKEN_URL_OVERRIDE) ??
+		DEFAULT_REFRESH_ENDPOINT
 	let refreshPromise: Promise<Result<LoadedCredential>> | undefined
 	const refreshOnce = (loaded: LoadedCredential): Promise<Result<LoadedCredential>> => {
 		if (refreshPromise !== undefined) return refreshPromise
-		refreshPromise = refreshCredential(loaded, clientId, fetcher).finally(() => {
+		refreshPromise = refreshCredential(loaded, clientId, fetcher, refreshEndpoint).finally(() => {
 			refreshPromise = undefined
 		})
 		return refreshPromise
 	}
-	const errorStatus = (error: unknown): number | undefined =>
-		isRecord(error) && typeof error.status === 'number' ? error.status : undefined
 	const requestFailure = (error: unknown): Result<never> => {
 		const status = errorStatus(error)
 		return fail(
@@ -258,31 +264,30 @@ export function createClaudeClient(clientId: string, fetcher: ClaudeFetcher = fe
 			error,
 		)
 	}
-	const send = (
-		loaded: LoadedCredential,
-		params: Anthropic.MessageCreateParams,
-		incoming: Headers,
-	): Promise<Response> => {
-		const client = new Anthropic({
+	const clientFor = (loaded: LoadedCredential, incoming: Headers): Anthropic =>
+		new Anthropic({
 			...loaded.credential,
-			baseURL: baseURL(),
+			baseURL,
 			defaultHeaders: defaultHeaders(incoming, loaded.credential),
 			fetch: fetcher,
 			maxRetries: 0,
 		})
-		return client.messages.create(normalizeModel(params)).asResponse()
-	}
-	const createMessage = (
+	const sendMessage = (
+		loaded: LoadedCredential,
 		params: Anthropic.MessageCreateParams,
 		incoming: Headers,
+	): Promise<Response> =>
+		clientFor(loaded, incoming).messages.create(normalizeModel(params)).asResponse()
+	const authenticatedRequest = (
+		send: (loaded: LoadedCredential) => Promise<Response>,
 	): Promise<Result<Response>> =>
-		readCredential().then((loaded) => {
+		readCredential(credentialsPath, environmentCredential).then((loaded) => {
 			if (!loaded.ok) return loaded
 			const refreshFirst = expiresSoon(loaded.value)
 			const current = refreshFirst ? refreshOnce(loaded.value) : Promise.resolve(ok(loaded.value))
 			return current.then((credential) => {
 				if (!credential.ok) return credential
-				return send(credential.value, params, incoming)
+				return send(credential.value)
 					.then(ok)
 					.catch((error: unknown) => {
 						if (refreshFirst || errorStatus(error) !== 401 || credential.value.source !== 'file') {
@@ -290,12 +295,15 @@ export function createClaudeClient(clientId: string, fetcher: ClaudeFetcher = fe
 						}
 						return refreshOnce(credential.value).then((refreshed) => {
 							if (!refreshed.ok) return refreshed
-							return send(refreshed.value, params, incoming).then(ok).catch(requestFailure)
+							return send(refreshed.value).then(ok).catch(requestFailure)
 						})
 					})
 			})
 		})
+	const createMessage = (
+		params: Anthropic.MessageCreateParams,
+		incoming: Headers,
+	): Promise<Result<Response>> =>
+		authenticatedRequest((loaded) => sendMessage(loaded, params, incoming))
 	return { createMessage }
 }
-
-export { parseOAuthFile }

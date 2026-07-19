@@ -1,18 +1,36 @@
 import { describe, expect, test } from 'bun:test'
 
-import { parseAnthropicRequest } from './anthropic.ts'
-import { encodeReasoning, toResponsesRequest } from './translate.ts'
+import { parseAnthropicRequest, parseTokenCountRequest } from './anthropic.ts'
+import { encodeDiscardedReasoning, encodeReasoning, translateRequest } from './translate.ts'
 
 function translate(value: unknown) {
 	const request = parseAnthropicRequest(value)
 	if (!request.ok) throw new Error(request.error.message)
-	const translated = toResponsesRequest(request.value)
+	const translated = translateRequest(request.value)
 	if (!translated.ok) throw new Error(translated.error.message)
 	return translated.value
 }
 
+test('parses token-count requests without requiring generation fields', () => {
+	expect(
+		parseTokenCountRequest({
+			messages: [{ content: 'Count this.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+		}),
+	).toEqual({
+		ok: true,
+		value: {
+			messages: [{ content: 'Count this.', role: 'user' }],
+			model: 'gpt-5.6-luna',
+		},
+	})
+	expect(parseTokenCountRequest({ messages: [], model: 'gpt-5.6-luna' })).toEqual(
+		expect.objectContaining({ ok: false }),
+	)
+})
+
 describe('Anthropic request translation', () => {
-	test('maps text, system instructions, tools, and tool results', () => {
+	test('maps text, system instructions, and tool results', () => {
 		const translated = translate({
 			max_tokens: 512,
 			messages: [
@@ -30,20 +48,10 @@ describe('Anthropic request translation', () => {
 			],
 			model: 'gpt-5.6-luna',
 			system: 'You are concise.',
-			tool_choice: { type: 'any' },
-			tools: [
-				{
-					description: 'Return weather.',
-					input_schema: { properties: { city: { type: 'string' } }, type: 'object' },
-					name: 'get_weather',
-				},
-			],
 		})
 
 		expect(translated.model).toBe('gpt-5.6-luna')
 		expect(translated.instructions).toBe('You are concise.')
-		expect(translated.tool_choice).toBe('required')
-		expect(translated.tools?.[0]).toMatchObject({ name: 'get_weather', type: 'function' })
 		expect(translated.input).toEqual([
 			{
 				content: [{ text: 'Call the weather tool.', type: 'input_text' }],
@@ -59,6 +67,28 @@ describe('Anthropic request translation', () => {
 			},
 			{ content: [{ text: 'Sunny', type: 'input_text' }], role: 'user', type: 'message' },
 		])
+	})
+
+	test('preserves client tool references in Codex history', () => {
+		const result = translateRequest({
+			max_tokens: 64,
+			messages: [
+				{
+					content: [
+						{
+							content: [{ tool_name: 'WebSearch', type: 'tool_reference' }],
+							tool_use_id: 'call-search',
+							type: 'tool_result',
+						},
+					],
+					role: 'user',
+				},
+			],
+			model: 'gpt-5.6-luna',
+		})
+		expect(result.ok).toBe(true)
+		if (result.ok)
+			expect(JSON.stringify(result.value.input)).toContain('[tool_reference:WebSearch]')
 	})
 
 	test('promotes Claude Code system-role messages into Responses instructions', () => {
@@ -87,7 +117,7 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 		})
 
-		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
+		expect(translated.input[0]).toEqual({
 			content: [{ annotations: [], text: 'Previous answer.', type: 'output_text' }],
 			id: expect.any(String),
 			role: 'assistant',
@@ -104,7 +134,7 @@ describe('Anthropic request translation', () => {
 			output_config: { effort: 'max' },
 		}
 		const translated = translate(request)
-		expect(translated.reasoning?.effort).toBe('xhigh')
+		expect(translated.effort).toBe('xhigh')
 	})
 
 	test('accepts Claude Code user metadata without forwarding it to Codex', () => {
@@ -132,27 +162,6 @@ describe('Anthropic request translation', () => {
 		expect(translated.instructions).toBe('Cached setup.\n\nCached instructions.')
 	})
 
-	test('uses a stable cache key for the same model, instructions, and tools', () => {
-		const request = {
-			max_tokens: 128,
-			messages: [{ content: 'Restarted session.', role: 'user' }],
-			model: 'gpt-5.6-luna',
-			system: 'Stable setup.',
-			tools: [
-				{
-					description: 'Return weather.',
-					input_schema: { properties: { city: { type: 'string' } }, type: 'object' },
-					name: 'get_weather',
-				},
-			],
-		}
-		const first = translate(request)
-		const second = translate(request)
-
-		expect(first.prompt_cache_key).toBe(second.prompt_cache_key)
-		expect(first.prompt_cache_key).toMatch(/^claudex:[0-9a-f]{64}$/)
-	})
-
 	test('maps adaptive and disabled thinking modes', () => {
 		const adaptive = translate({
 			max_tokens: 512,
@@ -166,8 +175,8 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 			thinking: { type: 'disabled' },
 		})
-		expect(adaptive.reasoning?.effort).toBe('medium')
-		expect(disabled.reasoning?.effort).toBe('none')
+		expect(adaptive.effort).toBe('medium')
+		expect(disabled.effort).toBe('none')
 	})
 
 	test('preserves the Claude Code xhigh effort extension', () => {
@@ -177,14 +186,14 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 			output_config: { effort: 'xhigh' },
 		})
-		expect(translated.reasoning?.effort).toBe('xhigh')
+		expect(translated.effort).toBe('xhigh')
 	})
 
-	test('maps gateway picker aliases to Codex model ids', () => {
+	test('keeps canonical gateway model ids', () => {
 		const translated = translate({
 			max_tokens: 128,
 			messages: [{ content: 'Use the selected picker model.', role: 'user' }],
-			model: 'anthropic-gpt-5.6-sol',
+			model: 'gpt-5.6-sol',
 		})
 
 		expect(translated.model).toBe('gpt-5.6-sol')
@@ -194,7 +203,7 @@ describe('Anthropic request translation', () => {
 		const translated = translate({
 			max_tokens: 128,
 			messages: [{ content: 'Use the long context model.', role: 'user' }],
-			model: 'anthropic-gpt-5.6-luna-1m[1m]',
+			model: 'gpt-5.6-luna-1m[1m]',
 		})
 
 		expect(translated.model).toBe('gpt-5.6-luna')
@@ -216,7 +225,7 @@ describe('Anthropic request translation', () => {
 			],
 			model: 'gpt-5.6-luna',
 		})
-		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
+		expect(translated.input[0]).toEqual({
 			content: [
 				{ detail: 'auto', image_url: 'https://example.test/image.png', type: 'input_image' },
 			],
@@ -231,12 +240,12 @@ describe('Anthropic request translation', () => {
 		})
 		expect(parsed.ok).toBe(true)
 		if (!parsed.ok) return
-		const invalid = toResponsesRequest(parsed.value)
+		const invalid = translateRequest(parsed.value)
 		expect(invalid.ok).toBe(false)
 		if (!invalid.ok) expect(invalid.error.message).toContain('messages[0].content[0]')
 	})
 
-	test('maps documents and structured output through SDK file and text formats', () => {
+	test('maps documents while accepting structured output', () => {
 		const translated = translate({
 			max_tokens: 256,
 			messages: [
@@ -265,7 +274,7 @@ describe('Anthropic request translation', () => {
 			},
 		})
 
-		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual({
+		expect(translated.input[0]).toEqual({
 			content: [
 				{
 					file_data: 'data:text/plain;base64,U0dWc2JHOD0=',
@@ -276,55 +285,6 @@ describe('Anthropic request translation', () => {
 			role: 'user',
 			type: 'message',
 		})
-		expect(translated.text?.format).toMatchObject({
-			name: 'anthropic_output',
-			strict: true,
-			type: 'json_schema',
-		})
-	})
-
-	test('maps web search, server tool search, deferred functions, and tool choice controls', () => {
-		const translated = translate({
-			max_tokens: 256,
-			messages: [{ content: 'Research this.', role: 'user' }],
-			model: 'gpt-5.6-luna',
-			tool_choice: { disable_parallel_tool_use: true, type: 'auto' },
-			tools: [
-				{
-					allowed_domains: ['example.test'],
-					name: 'web_search',
-					type: 'web_search_20260318',
-					user_location: { country: 'US', type: 'approximate' },
-				},
-				{
-					name: 'tool_search_tool_bm25',
-					type: 'tool_search_tool_bm25_20251119',
-				},
-				{
-					defer_loading: true,
-					input_schema: { properties: {}, type: 'object' },
-					name: 'deferred_tool',
-					strict: true,
-				},
-			],
-		})
-
-		expect(translated.parallel_tool_calls).toBe(false)
-		expect(translated.tools).toEqual([
-			{
-				filters: { allowed_domains: ['example.test'] },
-				type: 'web_search',
-				user_location: { country: 'US', type: 'approximate' },
-			},
-			{ execution: 'server', type: 'tool_search' },
-			{
-				defer_loading: true,
-				name: 'deferred_tool',
-				parameters: { properties: {}, type: 'object' },
-				strict: true,
-				type: 'function',
-			},
-		])
 	})
 
 	test('round-trips opaque reasoning signatures into Responses history items', () => {
@@ -341,6 +301,11 @@ describe('Anthropic request translation', () => {
 				{
 					content: [
 						{
+							signature: encodeDiscardedReasoning(),
+							thinking: 'Abandoned transport attempt.',
+							type: 'thinking',
+						},
+						{
 							signature: encodeReasoning(reasoning),
 							thinking: 'Checked it.',
 							type: 'thinking',
@@ -354,8 +319,8 @@ describe('Anthropic request translation', () => {
 			model: 'gpt-5.6-luna',
 		})
 
-		expect(Array.isArray(translated.input) ? translated.input[0] : undefined).toEqual(reasoning)
-		expect(Array.isArray(translated.input) ? translated.input[1] : undefined).toMatchObject({
+		expect(translated.input[0]).toEqual(reasoning)
+		expect(translated.input[1]).toMatchObject({
 			role: 'assistant',
 			type: 'message',
 		})
@@ -377,20 +342,9 @@ describe('Anthropic request translation', () => {
 			})
 			expect(parsed.ok).toBe(true)
 			if (!parsed.ok) continue
-			const translated = toResponsesRequest(parsed.value)
+			const translated = translateRequest(parsed.value)
 			expect(translated.ok).toBe(false)
 			if (!translated.ok) expect(translated.error.message.startsWith(field)).toBe(true)
 		}
-
-		const parsed = parseAnthropicRequest({
-			max_tokens: 128,
-			messages: [{ content: 'Hello', role: 'user' }],
-			model: 'gpt-5.6-luna',
-			tools: [{ name: 'bash', type: 'bash_20250124' }],
-		})
-		if (!parsed.ok) throw new Error(parsed.error.message)
-		const translated = toResponsesRequest(parsed.value)
-		expect(translated.ok).toBe(false)
-		if (!translated.ok) expect(translated.error.message).toStartWith('tools[0].type:')
 	})
 })
