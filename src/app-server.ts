@@ -11,6 +11,10 @@ type NotificationHandler = (params: unknown) => void
 type RequestHandler = (params: unknown) => unknown | Promise<unknown>
 export type WebSearchMode = 'cached' | 'disabled' | 'indexed' | 'live'
 
+export function isWebSearchEnabled(mode: WebSearchMode | undefined): boolean {
+	return mode === 'cached' || mode === 'indexed' || mode === 'live'
+}
+
 interface JsonRpcError {
 	readonly code: number
 	readonly message: string

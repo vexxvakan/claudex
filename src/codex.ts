@@ -1,6 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk'
 
-import { type AppServerClient, redactDiagnostic } from './app-server.ts'
+import { isWebSearchEnabled, type AppServerClient, redactDiagnostic } from './app-server.ts'
 import {
 	DynamicToolBridge,
 	type ClaudeToolUse,
@@ -623,7 +623,9 @@ export class CodexBridge {
 		if (!refreshed.ok) return refreshed
 		const translated = translateRequest(request, this.#options)
 		if (!translated.ok) return translated
-		const specs = dynamicToolSpecs(request.tools)
+		const specs = dynamicToolSpecs(request.tools, {
+			webSearchEnabled: isWebSearchEnabled(this.#app.webSearchMode),
+		})
 		if (!specs.ok) return specs
 		const requestedModel =
 			this.#options.modelOverride !== undefined && this.#options.modelOverride.length > 0
@@ -686,9 +688,8 @@ export class CodexBridge {
 					approvalPolicy: 'never',
 					baseInstructions: `${translated.value.instructions}\n\n${toolInstructions({
 						clientToolSearch,
-						codexWebSearchDisabled: this.#app.webSearchMode === 'disabled',
-						codexWebSearchEnabled:
-							this.#app.webSearchMode !== undefined && this.#app.webSearchMode !== 'disabled',
+						codexWebSearchDisabled: !isWebSearchEnabled(this.#app.webSearchMode),
+						codexWebSearchEnabled: isWebSearchEnabled(this.#app.webSearchMode),
 						deferredToolsAvailable: deferred,
 					})}`,
 					config: threadConfig,

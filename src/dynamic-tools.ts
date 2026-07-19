@@ -134,6 +134,7 @@ function isRegexToolSearch(type: string): boolean {
 
 export function dynamicToolSpecs(
 	tools: Anthropic.MessageCreateParams['tools'],
+	options: { readonly webSearchEnabled?: boolean } = {},
 ): Result<readonly DynamicToolSpec[]> {
 	const eager: DynamicFunctionToolSpec[] = []
 	const deferred: DynamicFunctionToolSpec[] = []
@@ -141,6 +142,7 @@ export function dynamicToolSpecs(
 	let hasToolSearch = false
 	for (const [index, value] of (tools ?? []).entries()) {
 		if (isRecord(value) && typeof value.type === 'string' && value.type !== 'custom') {
+			if (value.type.startsWith('web_search_') && options.webSearchEnabled === true) continue
 			if (isToolSearch(value.type)) {
 				hasToolSearch = true
 				continue

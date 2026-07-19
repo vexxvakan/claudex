@@ -1,4 +1,5 @@
 import { parseAnthropicRequest, parseTokenCountRequest } from './anthropic.ts'
+import { isWebSearchEnabled } from './app-server.ts'
 import type { ClaudeClient } from './claude.ts'
 import type { CodexBridge } from './codex.ts'
 import { type RuntimeLogger, writeLog } from './log.ts'
@@ -127,7 +128,7 @@ export function messageProvider(
 ): MessageProvider {
 	if (isClaudeModel(request.model)) return 'claude'
 	if (
-		webSearchMode === 'disabled' &&
+		!isWebSearchEnabled(webSearchMode) &&
 		request.tools?.some(
 			(tool) =>
 				isRecord(tool) && typeof tool.type === 'string' && tool.type.startsWith('web_search_'),

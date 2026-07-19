@@ -54,7 +54,7 @@ test('advertises current model limits and canonical 1M identities', () => {
 	)
 })
 
-test('routes only disabled Codex hosted web search requests through Claude', () => {
+test('routes hosted web search to the configured provider', () => {
 	const webSearch = {
 		max_tokens: 256,
 		messages: [{ content: 'Search.', role: 'user' as const }],
@@ -62,7 +62,10 @@ test('routes only disabled Codex hosted web search requests through Claude', () 
 		tools: [{ max_uses: 8, name: 'web_search', type: 'web_search_20250305' as const }],
 	}
 	expect(messageProvider(webSearch, 'disabled')).toBe('claude-web-search')
-	expect(messageProvider(webSearch, 'live')).toBe('codex')
+	expect(messageProvider(webSearch, undefined)).toBe('claude-web-search')
+	for (const mode of ['cached', 'indexed', 'live'] as const) {
+		expect(messageProvider(webSearch, mode)).toBe('codex')
+	}
 	expect(messageProvider({ model: webSearch.model }, 'disabled')).toBe('codex')
 	expect(messageProvider({ ...webSearch, model: 'haiku' }, 'disabled')).toBe('claude')
 })
