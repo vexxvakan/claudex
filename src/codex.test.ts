@@ -57,7 +57,7 @@ class FakeApp implements AppServerClient {
 const baseRequest: Anthropic.MessageCreateParams = {
 	max_tokens: 128,
 	messages: [{ content: 'Inspect both files', role: 'user' }],
-	model: 'gpt-5.6-luna',
+	model: 'claude-gpt-5.6-luna',
 	output_config: { format: { schema: { type: 'object' }, type: 'json_schema' } },
 	stream: true,
 	tools: [
@@ -357,7 +357,7 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 		startTurn = resolve
 	})
 	const bridge = new CodexBridge(app)
-	const longContextRequest = { ...baseRequest, model: 'gpt-5.6-luna-1m[1m]' }
+	const longContextRequest = { ...baseRequest, model: 'claude-gpt-5.6-luna-1m[1m]' }
 	const creating = bridge.createMessage(longContextRequest)
 	await Bun.sleep(0)
 	expect(app.requests.some((request) => request.method === 'turn/start')).toBe(true)
@@ -442,7 +442,7 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 		const secondEvents = await events(second.value)
 		expect(secondEvents[0]).toEqual(
 			expect.objectContaining({
-				message: expect.objectContaining({ model: 'gpt-5.6-luna-1m[1m]' }),
+				message: expect.objectContaining({ model: 'claude-gpt-5.6-luna-1m[1m]' }),
 			}),
 		)
 	}
@@ -846,7 +846,7 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 		scopeHash: registry.hash({
 			instructions: translated.value.instructions,
 			model: translated.value.model,
-			responseModel: 'gpt-5.6-luna',
+			responseModel: 'claude-gpt-5.6-luna',
 			tools: specs.value,
 			webSearchMode: 'live',
 		}),

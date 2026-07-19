@@ -113,6 +113,7 @@ function authorized(request: Request, token: string): boolean {
 
 function isClaudeModel(model: string): boolean {
 	const normalizedModel = withoutContextSuffix(model)
+	if (normalizedModel.startsWith('claude-gpt-')) return false
 	return (
 		normalizedModel.startsWith('claude-') ||
 		normalizedModel === 'fable' ||

@@ -15,16 +15,16 @@ test('parses token-count requests without requiring generation fields', () => {
 	expect(
 		parseTokenCountRequest({
 			messages: [{ content: 'Count this.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		}),
 	).toEqual({
 		ok: true,
 		value: {
 			messages: [{ content: 'Count this.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		},
 	})
-	expect(parseTokenCountRequest({ messages: [], model: 'gpt-5.6-luna' })).toEqual(
+	expect(parseTokenCountRequest({ messages: [], model: 'claude-gpt-5.6-luna' })).toEqual(
 		expect.objectContaining({ ok: false }),
 	)
 })
@@ -46,7 +46,7 @@ describe('Anthropic request translation', () => {
 					role: 'user',
 				},
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			system: 'You are concise.',
 		})
 
@@ -84,7 +84,7 @@ describe('Anthropic request translation', () => {
 					role: 'user',
 				},
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 		expect(result.ok).toBe(true)
 		if (result.ok)
@@ -98,7 +98,7 @@ describe('Anthropic request translation', () => {
 				{ content: 'System prompt from the message list.', role: 'system' },
 				{ content: 'Hello', role: 'user' },
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 
 		expect(translated.instructions).toBe('System prompt from the message list.')
@@ -114,7 +114,7 @@ describe('Anthropic request translation', () => {
 				{ content: 'Previous answer.', role: 'assistant' },
 				{ content: 'Continue.', role: 'user' },
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 
 		expect(translated.input[0]).toEqual({
@@ -130,7 +130,7 @@ describe('Anthropic request translation', () => {
 		const request = {
 			max_tokens: 512,
 			messages: [{ content: 'Think carefully.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			output_config: { effort: 'max' },
 		}
 		const translated = translate(request)
@@ -142,7 +142,7 @@ describe('Anthropic request translation', () => {
 			max_tokens: 128,
 			messages: [{ content: 'Restarted session.', role: 'user' }],
 			metadata: { user_id: 'claude-code-user' },
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 
 		expect(translated).not.toHaveProperty('metadata')
@@ -152,7 +152,7 @@ describe('Anthropic request translation', () => {
 		const translated = translate({
 			max_tokens: 128,
 			messages: [{ content: 'Restarted session.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			system: [
 				{ text: 'Cached setup.', type: 'text' },
 				{ cache_control: { type: 'ephemeral' }, text: 'Cached instructions.', type: 'text' },
@@ -166,13 +166,13 @@ describe('Anthropic request translation', () => {
 		const adaptive = translate({
 			max_tokens: 512,
 			messages: [{ content: 'Think adaptively.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			thinking: { type: 'adaptive' },
 		})
 		const disabled = translate({
 			max_tokens: 512,
 			messages: [{ content: 'Do not think.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			thinking: { type: 'disabled' },
 		})
 		expect(adaptive.effort).toBe('medium')
@@ -183,7 +183,7 @@ describe('Anthropic request translation', () => {
 		const translated = translate({
 			max_tokens: 512,
 			messages: [{ content: 'Use deep reasoning.', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			output_config: { effort: 'xhigh' },
 		})
 		expect(translated.effort).toBe('xhigh')
@@ -193,7 +193,7 @@ describe('Anthropic request translation', () => {
 		const translated = translate({
 			max_tokens: 128,
 			messages: [{ content: 'Use the selected picker model.', role: 'user' }],
-			model: 'gpt-5.6-sol',
+			model: 'claude-gpt-5.6-sol',
 		})
 
 		expect(translated.model).toBe('gpt-5.6-sol')
@@ -203,7 +203,7 @@ describe('Anthropic request translation', () => {
 		const translated = translate({
 			max_tokens: 128,
 			messages: [{ content: 'Use the long context model.', role: 'user' }],
-			model: 'gpt-5.6-luna-1m[1m]',
+			model: 'claude-gpt-5.6-luna-1m[1m]',
 		})
 
 		expect(translated.model).toBe('gpt-5.6-luna')
@@ -223,7 +223,7 @@ describe('Anthropic request translation', () => {
 					role: 'user',
 				},
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 		expect(translated.input[0]).toEqual({
 			content: [
@@ -236,7 +236,7 @@ describe('Anthropic request translation', () => {
 		const parsed = parseAnthropicRequest({
 			max_tokens: 128,
 			messages: [{ content: [{ type: 'document' }], role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 		expect(parsed.ok).toBe(true)
 		if (!parsed.ok) return
@@ -260,7 +260,7 @@ describe('Anthropic request translation', () => {
 					role: 'user',
 				},
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			output_config: {
 				format: {
 					schema: {
@@ -316,7 +316,7 @@ describe('Anthropic request translation', () => {
 				},
 				{ content: 'Continue.', role: 'user' },
 			],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		})
 
 		expect(translated.input[0]).toEqual(reasoning)
@@ -338,7 +338,7 @@ describe('Anthropic request translation', () => {
 				[field]: value,
 				max_tokens: 128,
 				messages: [{ content: 'Hello', role: 'user' }],
-				model: 'gpt-5.6-luna',
+				model: 'claude-gpt-5.6-luna',
 			})
 			expect(parsed.ok).toBe(true)
 			if (!parsed.ok) continue

@@ -107,8 +107,41 @@ test.each([
 		),
 		{
 			level: 'error',
-			message: 'failed Authorization: [redacted] token=[redacted] at [path] with "[redacted]"',
+			message:
+				'failed Authorization: [redacted] token=[redacted] at /root/private/file with "prompt"',
 			target: 'codex_core::tools::router',
+		},
+	],
+	[
+		codexLog(
+			'ERROR',
+			{
+				error:
+					'{"type":"invalid_request_error","code":400,"error":{"type":"model_not_found","message":"The requested model does not exist"}}',
+			},
+			'codex_core::client',
+		),
+		{
+			level: 'error',
+			message:
+				'{"type":"invalid_request_error","code":400,"error":{"type":"model_not_found","message":"The requested model does not exist"}}',
+			target: 'codex_core::client',
+		},
+	],
+	[
+		codexLog(
+			'ERROR',
+			{
+				error:
+					'{"type":"invalid_request_error","code":401,"input_tokens":12,"error":{"message":"Unauthorized","token":"private"}}',
+			},
+			'codex_core::client',
+		),
+		{
+			level: 'error',
+			message:
+				'{"type":"invalid_request_error","code":401,"input_tokens":12,"error":{"message":"Unauthorized","token":"[redacted]"}}',
+			target: 'codex_core::client',
 		},
 	],
 	[

@@ -8,7 +8,7 @@ test('counts the deterministic serialization with o200k_base without model ident
 			{ content: 'Inspect the repository.', role: 'user' as const },
 			{ content: 'I found the relevant files.', role: 'assistant' as const },
 		],
-		model: 'gpt-5.6-luna',
+		model: 'claude-gpt-5.6-luna',
 		system: 'Be concise.',
 		tools: [
 			{
@@ -24,14 +24,14 @@ test('counts the deterministic serialization with o200k_base without model ident
 	}
 	const estimate = roughInputTokenEstimate(request)
 	expect(estimate).toEqual({ inputTokens: 69, serializedCharacters: 304 })
-	expect(roughInputTokenEstimate({ ...request, model: 'gpt-5.6-sol' })).toEqual(estimate)
+	expect(roughInputTokenEstimate({ ...request, model: 'claude-gpt-5.6-sol' })).toEqual(estimate)
 })
 
 test('labels empty textual content with a nonzero framing estimate', () => {
 	expect(
 		roughInputTokenEstimate({
 			messages: [{ content: '', role: 'user' }],
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 		}).inputTokens,
 	).toBeGreaterThan(0)
 })

@@ -40,12 +40,12 @@ test('advertises current model limits and canonical 1M identities', () => {
 	}
 	expect(result.has_more).toBe(false)
 	expect(result.data).toHaveLength(6)
-	expect(result.data.every((model) => model.id.startsWith('gpt-'))).toBe(true)
+	expect(result.data.every((model) => model.id.startsWith('claude-gpt-'))).toBe(true)
 	expect(result.data.some((model) => model.id.startsWith('anthropic-'))).toBe(false)
-	expect(result.data.find((model) => model.id === 'gpt-5.6-luna')).toEqual(
+	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna')).toEqual(
 		expect.objectContaining({ max_input_tokens: 200_000, max_tokens: 128_000, type: 'model' }),
 	)
-	expect(result.data.find((model) => model.id === 'gpt-5.6-luna-1m[1m]')).toEqual(
+	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna-1m[1m]')).toEqual(
 		expect.objectContaining({
 			max_input_tokens: 1_050_000,
 			max_tokens: 128_000,
@@ -58,7 +58,7 @@ test('routes hosted web search to the configured provider', () => {
 	const webSearch = {
 		max_tokens: 256,
 		messages: [{ content: 'Search.', role: 'user' as const }],
-		model: 'gpt-5.6-luna',
+		model: 'claude-gpt-5.6-luna',
 		tools: [{ max_uses: 8, name: 'web_search', type: 'web_search_20250305' as const }],
 	}
 	expect(messageProvider(webSearch, 'disabled')).toBe('claude-web-search')
@@ -67,7 +67,10 @@ test('routes hosted web search to the configured provider', () => {
 		expect(messageProvider(webSearch, mode)).toBe('codex')
 	}
 	expect(messageProvider({ model: webSearch.model }, 'disabled')).toBe('codex')
-	expect(messageProvider({ ...webSearch, model: 'haiku' }, 'disabled')).toBe('claude')
+	expect(messageProvider({ model: 'claude-gpt-unknown' }, 'disabled')).toBe('codex')
+	for (const model of ['haiku', 'sonnet', 'opus', 'fable', 'claude-fable-5']) {
+		expect(messageProvider({ ...webSearch, model }, 'disabled')).toBe('claude')
+	}
 })
 
 test('removes GPT-specific beta headers from the Claude web-search fallback', () => {
@@ -85,7 +88,7 @@ test('removes GPT effort and selects Haiku for the Claude web-search fallback', 
 	expect(
 		claudeWebSearchRequest({
 			max_tokens: 256,
-			model: 'gpt-5.6-luna',
+			model: 'claude-gpt-5.6-luna',
 			output_config: { effort: 'max' },
 		}),
 	).toEqual({ max_tokens: 256, model: 'haiku' })
