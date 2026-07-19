@@ -210,6 +210,10 @@ test('preserves agent message boundaries with reasoning and token accounting', a
 			output_tokens: 25,
 		},
 	})
+	expect(output.slice(-2).map((event) => (event as { type?: string }).type)).toEqual([
+		'message_delta',
+		'message_stop',
+	])
 	expect(bridge.usageSnapshot()).toEqual(
 		expect.objectContaining({
 			cache_read_input_tokens: 800,
@@ -926,6 +930,42 @@ test('matches a returned assistant message after a bridge restart', async () => 
 	expect(second.ok).toBe(true)
 	expect(secondApp.requests.map((request) => request.method)).toEqual([
 		'thread/resume',
+		'turn/start',
+	])
+})
+
+test('starts a new thread when replayed assistant history differs from the returned message', async () => {
+	const registry = LineageRegistry.ephemeral()
+	const firstApp = new FakeApp()
+	const firstBridge = new CodexBridge(firstApp, { registry })
+	const first = await firstBridge.createMessage(baseRequest)
+	expect(first.ok).toBe(true)
+	firstApp.notifications.get('item/agentMessage/delta')?.({
+		delta: 'remembered',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	firstApp.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+
+	const secondApp = new FakeApp()
+	const secondBridge = new CodexBridge(secondApp, { registry })
+	const second = await secondBridge.createMessage({
+		...baseRequest,
+		messages: [
+			...baseRequest.messages,
+			{ content: [{ text: 'edited', type: 'text' }], role: 'assistant' },
+			{ content: 'What did you remember?', role: 'user' },
+		],
+	})
+	expect(second.ok).toBe(true)
+	expect(secondApp.requests.map((request) => request.method)).toEqual([
+		'thread/start',
+		'thread/inject_items',
 		'turn/start',
 	])
 })

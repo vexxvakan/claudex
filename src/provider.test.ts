@@ -113,6 +113,7 @@ test('Anthropic SDK refreshes expired Claude OAuth credentials before sending', 
 			'11111111-2222-4333-8444-555555555555',
 		)
 		expect(requests[1]?.headers.get('authorization')).toBe('Bearer refreshed-token')
+		expect(requests[1]?.headers.get('x-api-key')).toBeNull()
 		const persisted = await Bun.file(path).json()
 		expect(persisted.claudeAiOauth.accessToken).toBe('refreshed-token')
 		expect(persisted.claudeAiOauth.refreshToken).toBe('rotated-refresh-token')

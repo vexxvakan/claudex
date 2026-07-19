@@ -102,6 +102,18 @@ test('expands one app-server batch into parallel Claude tool uses and aggregates
 	expect(suspended.value.toolUses).toHaveLength(2)
 	expect(bridge.pendingCount).toBe(1)
 	const [first, second] = suspended.value.toolUses
+	expect(first?.id).toStartWith('toolu_')
+	expect(second?.id).toStartWith('toolu_')
+	expect(first?.id).not.toBe(second?.id)
+	expect(
+		bridge.resume([
+			{
+				content: [{ content: 'unrelated', tool_use_id: 'toolu_unrelated', type: 'tool_result' }],
+				role: 'user',
+			},
+		]),
+	).toEqual({ ok: true, value: false })
+	expect(bridge.pendingCount).toBe(1)
 	const resumed = bridge.resume([
 		{
 			content: [

@@ -63,6 +63,10 @@ class FakeProcess implements AppServerProcess {
 			new TextEncoder().encode(`${JSON.stringify({ id, method, params })}\n`),
 		)
 	}
+
+	async notify(method: string, params: unknown): Promise<void> {
+		await this.#writer.write(new TextEncoder().encode(`${JSON.stringify({ method, params })}\n`))
+	}
 }
 
 test('resolves the native executable from the pinned Codex package', () => {
@@ -248,4 +252,64 @@ test('initializes experimental app-server and handles a suspended server request
 		id: 61,
 	})
 	await started.value.close()
+})
+
+test('correlates out-of-order responses and dispatches notifications and unknown methods', async () => {
+	const process = new FakeProcess()
+	const started = await startAppServer({ executable: '/fake/codex', spawn: () => process })
+	expect(started.ok).toBe(true)
+	if (!started.ok) return
+
+	const first = started.value.request<string>('first', { sequence: 1 })
+	const second = started.value.request<string>('second', { sequence: 2 })
+	const firstWrite = process.writes.at(-2) as { id: number }
+	const secondWrite = process.writes.at(-1) as { id: number }
+	await process.respond(secondWrite.id, 'second-response')
+	await process.respond(firstWrite.id, 'first-response')
+	expect(await Promise.all([first, second])).toEqual(['first-response', 'second-response'])
+
+	let notification: unknown
+	const unsubscribe = started.value.onNotification('turn/progress', (params) => {
+		notification = params
+	})
+	await process.notify('turn/progress', { step: 1 })
+	await Bun.sleep(0)
+	expect(notification).toEqual({ step: 1 })
+	unsubscribe()
+
+	await process.request(72, 'unknown/method', { private: true })
+	await Bun.sleep(0)
+	expect(process.writes.at(-1)).toEqual({
+		error: { code: -32601, message: 'Method not found' },
+		id: 72,
+	})
+	await started.value.close()
+})
+
+test('rejects pending requests when the app-server process exits', async () => {
+	const process = new FakeProcess()
+	let unexpectedExit: number | undefined
+	const started = await startAppServer({
+		executable: '/fake/codex',
+		onExit: (code) => {
+			unexpectedExit = code
+		},
+		spawn: () => process,
+	})
+	expect(started.ok).toBe(true)
+	if (!started.ok) return
+
+	const pending = started.value.request('never-responds')
+	process.kill()
+	const outcome = await Promise.race([
+		pending.then(
+			() => 'resolved',
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		),
+		Bun.sleep(100).then(() => 'timed out'),
+	])
+	expect(outcome).toBe('Codex app-server exited')
+	expect(await started.value.exited).toBe(1)
+	expect(unexpectedExit).toBe(1)
+	await expect(started.value.request('after-exit')).rejects.toThrow('Codex app-server is closed')
 })

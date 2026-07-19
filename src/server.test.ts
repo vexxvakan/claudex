@@ -1,13 +1,40 @@
 import { expect, test } from 'bun:test'
 
 import {
+	type ServerOptions,
 	claudeWebSearchHeaders,
 	claudeWebSearchRequest,
+	createServer,
 	messageProvider,
 	modelList,
 	roughEstimateResponse,
 	toolLogFields,
 } from './server.ts'
+
+const testPort = (): number =>
+	10_000 + (Number.parseInt(crypto.randomUUID().slice(0, 4), 16) % 40_000)
+
+const emptyUsage = () => ({
+	cache_read_input_tokens: 0,
+	estimated_cost_usd: 0,
+	input_tokens: 0,
+	models: [],
+	output_tokens: 0,
+	started_at: '1970-01-01T00:00:00.000Z',
+	total_input_tokens: 0,
+	turns: 0,
+	updated_at: null,
+})
+
+const unusedClaudeClient: ServerOptions['claudeClient'] = {
+	createMessage: () => Promise.resolve({ ok: true, value: Response.json({}) }),
+}
+
+const unusedCodexBridge: ServerOptions['codexBridge'] = {
+	createMessage: () => Promise.resolve({ ok: true, value: Response.json({}) }),
+	usageSnapshot: emptyUsage,
+	webSearchMode: 'live',
+}
 
 test('summarizes tool routing capabilities without logging tool definitions', () => {
 	expect(
@@ -98,4 +125,99 @@ test('marks local token counts as rough estimates', async () => {
 	const response = roughEstimateResponse({ input_tokens: 42 })
 	expect(response.headers.get('x-claudex-token-count')).toBe('rough-estimate')
 	expect(await response.json()).toEqual({ input_tokens: 42 })
+})
+
+test('requires bearer or API-key authentication and returns an Anthropic JSON error', async () => {
+	const server = createServer({
+		authToken: 'gateway-token',
+		claudeClient: unusedClaudeClient,
+		codexBridge: unusedCodexBridge,
+		port: testPort(),
+	})
+	try {
+		const unauthorized = await fetch(new Request(new URL('/v1/models', server.url).href))
+		expect(unauthorized.status).toBe(401)
+		expect(unauthorized.headers.get('content-type')).toBe('application/json')
+		expect(await unauthorized.json()).toEqual({
+			error: { message: 'Unauthorized', type: 'invalid_request_error' },
+			type: 'error',
+		})
+
+		const apiKeyAuthorized = await fetch(
+			new Request(new URL('/v1/models', server.url).href, {
+				headers: { 'x-api-key': 'gateway-token' },
+			}),
+		)
+		expect(apiKeyAuthorized.status).toBe(200)
+
+		const bearerAuthorized = await fetch(
+			new Request(new URL('/v1/models', server.url).href, {
+				headers: { authorization: 'Bearer gateway-token' },
+			}),
+		)
+		expect(bearerAuthorized.status).toBe(200)
+	} finally {
+		await server.stop(true)
+	}
+})
+
+test('preserves Claude SSE terminal order while filtering hop-by-hop response headers', async () => {
+	const upstreamBody = [
+		'event: message_delta',
+		'data: {"type":"message_delta"}',
+		'',
+		'event: message_stop',
+		'data: {"type":"message_stop"}',
+		'',
+		'',
+	].join('\n')
+	const claudeClient: ServerOptions['claudeClient'] = {
+		createMessage: () =>
+			Promise.resolve({
+				ok: true,
+				value: new Response(upstreamBody, {
+					headers: {
+						connection: 'keep-alive',
+						'content-encoding': 'identity',
+						'content-length': '999',
+						'content-type': 'text/event-stream',
+						'x-upstream-request-id': 'request-1',
+					},
+					status: 206,
+					statusText: 'Partial Content',
+				}),
+			}),
+	}
+	const server = createServer({
+		authToken: 'gateway-token',
+		claudeClient,
+		codexBridge: unusedCodexBridge,
+		logger: () => undefined,
+		port: testPort(),
+	})
+	try {
+		const response = await fetch(
+			new Request(new URL('/v1/messages', server.url).href, {
+				body: JSON.stringify({
+					max_tokens: 64,
+					messages: [{ content: 'Hello', role: 'user' }],
+					model: 'haiku',
+					stream: true,
+				}),
+				headers: {
+					authorization: 'Bearer gateway-token',
+					'content-type': 'application/json',
+				},
+				method: 'POST',
+			}),
+		)
+		expect(response.status).toBe(206)
+		expect(response.statusText).toBe('Partial Content')
+		expect(response.headers.get('content-encoding')).toBeNull()
+		expect(response.headers.get('content-length')).not.toBe('999')
+		expect(response.headers.get('x-upstream-request-id')).toBe('request-1')
+		expect(await response.text()).toBe(upstreamBody)
+	} finally {
+		await server.stop(true)
+	}
 })

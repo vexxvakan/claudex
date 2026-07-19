@@ -42,7 +42,7 @@ describe('Anthropic request translation', () => {
 					role: 'assistant',
 				},
 				{
-					content: 'Sunny',
+					content: [{ content: 'Sunny', tool_use_id: 'tool_1', type: 'tool_result' }],
 					role: 'user',
 				},
 			],
@@ -65,7 +65,7 @@ describe('Anthropic request translation', () => {
 				name: 'get_weather',
 				type: 'function_call',
 			},
-			{ content: [{ text: 'Sunny', type: 'input_text' }], role: 'user', type: 'message' },
+			{ call_id: 'tool_1', output: 'Sunny', type: 'function_call_output' },
 		])
 	})
 
