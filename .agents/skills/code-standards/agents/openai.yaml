@@ -1,4 +1,0 @@
-interface:
-  display_name: 'Code Standards'
-  short_description: 'Apply Vakan product code conventions'
-  default_prompt: 'Use $code-standards to implement or review product code against Vakan conventions.'

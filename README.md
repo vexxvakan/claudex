@@ -1,93 +1,274 @@
 # Claudex
 
-Claudex is a local Anthropic Messages API proxy for Claude Code. It routes native
-Claude models through the Anthropic TypeScript SDK and GPT gateway models through a
-supervised Codex app-server sidecar. Claude Code remains the agent and tool executor;
-Codex supplies the model, persistent threads, authentication, and token usage.
+> Keep Claude Code. Embrace Codex.
 
-## Run
+Claudex is a small local bridge that lets **Claude Code** talk to **Codex** through
+the Anthropic Messages API it already understands. Your prompts, tools, permissions,
+skills, and shell workflow stay where they are. Only the model endpoint changes.
 
-```bash
+```text
+                 your existing workflow
+  Claude Code  ------------------------------>  Claude Code tools and permissions
+       |
+       |  Anthropic Messages API
+       v
+  Claudex (127.0.0.1)  ---------------------->  Codex app-server
+       |
+       +--> native Claude models can still pass through normally
+```
+
+Claudex is deliberately local. It does not replace Claude Code as the agent, and it
+does not ask you to rebuild your harness around a new tool protocol.
+
+## The short version
+
+You need three things:
+
+1. Claude Code installed and signed in.
+2. Codex installed and signed in.
+3. Bun 1.3.14 or newer.
+
+Then:
+
+```sh
 bun install --frozen-lockfile
 bun run dev
 ```
 
-Start Claude Code in another terminal with the proxy as its endpoint:
+In another terminal, after the one-time Claude Code setting below:
 
-```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \
-ANTHROPIC_AUTH_TOKEN=local \
-ANTHROPIC_MODEL=haiku \
+```sh
 claude
 ```
 
-`ANTHROPIC_AUTH_TOKEN` only protects the loopback endpoint. App-server reads and
-refreshes the Codex credentials already stored in `CODEX_HOME`; Claudex never reads,
-copies, or logs them. The HTTP listener opens only after app-server initialization and
-an authenticated `account/read`.
+That is the whole switch. The two terminals are intentional: Claudex stays running
+as the local bridge while Claude Code remains your normal interactive client.
 
-Runtime logs default to compact colored headers with indented structured fields.
-`CLAUDEX_LOG_FORMAT=json` selects JSON lines and `NO_COLOR=1` removes ANSI colors.
-Events cover lifecycle, tools, usage, and cost without request content or credentials;
-thread IDs are HMAC-shortened.
+## From zero
 
-Claude Code uses pinned model slots for the three gateway models. The proxy translates
-the long-context picker aliases back to their Codex model ids:
+### 1. Install and sign in to the clients
 
-| Picker label       | Gateway id             | Codex model     | Context |
-| ------------------ | ---------------------- | --------------- | ------- |
-| GPT 5.6 Sol        | `gpt-5.6-sol`          | `gpt-5.6-sol`   | 200K    |
-| GPT 5.6 Sol [1M]   | `gpt-5.6-sol-1m[1m]`   | `gpt-5.6-sol`   | 1.05M   |
-| GPT 5.6 Terra      | `gpt-5.6-terra`        | `gpt-5.6-terra` | 200K    |
-| GPT 5.6 Terra [1M] | `gpt-5.6-terra-1m[1m]` | `gpt-5.6-terra` | 1.05M   |
-| GPT 5.6 Luna       | `gpt-5.6-luna`         | `gpt-5.6-luna`  | 200K    |
-| GPT 5.6 Luna [1M]  | `gpt-5.6-luna-1m[1m]`  | `gpt-5.6-luna`  | 1.05M   |
+Install Claude Code using the [official Claude Code setup guide](https://docs.anthropic.com/en/docs/claude-code/getting-started).
+Start `claude` once and complete its sign-in flow. Claudex uses the Claude Code
+installation to discover the client configuration it needs for native Claude requests.
 
-The gateway discovery endpoint returns each picker label plus richer description and
-context metadata. Claude Code currently renders only `display_name` for discovered
-gateway rows. Native Claude models remain available in Claude Code and are passed
-through the Anthropic SDK instead of being silently mapped to a GPT model.
-The former `anthropic-gpt-*` aliases are not accepted; settings and saved commands must
-use the canonical `gpt-*` ids.
-
-Each response maps app-server's latest completion usage to Anthropic's uncached and
-cache-read counters. Claudex separately prices the full turn from cumulative usage.
-Runtime `codex.turn.complete` events and this authenticated endpoint expose the
-process-session estimate:
+Install Codex using the [official Codex CLI guide](https://help.openai.com/en/articles/11096431),
+then sign in:
 
 ```sh
-curl -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" \
-  http://127.0.0.1:8787/v1/claudex/usage
+codex --login
 ```
 
-The endpoint reports token totals, turns, model breakdowns, and `estimated_cost_usd`.
-These are model-card API estimates, not Codex subscription charges. Inputs above
-272,000 tokens use the documented long-context rates.
+Claudex uses the Codex app-server bundled with this project. Your existing Codex login
+is still the source of authentication; Claudex does not need you to copy an API key
+into the repository. If you use a custom `CODEX_HOME`, export it before starting
+Claudex.
 
-`POST /v1/messages/count_tokens` uses local `o200k_base` BPE over deterministic request
-content. It makes no provider request or Codex turn. The result remains a rough estimate
-because private Codex framing is unavailable; completed app-server usage is authoritative.
+Check the tools are visible in the same shell you will use for setup:
 
-GPT conversations persist through a private HMAC lineage registry under `~/.claudex`.
-Prompts and tool content are never stored there. Thread lifecycle, history injection,
-parallel tool aggregation, usage accounting, and failure contracts are documented in
-`docs/architecture.md`.
+```sh
+command -v claude
+command -v codex
+claude --version
+codex --version
+bun --version
+```
 
-Claude Code disables tool discovery for custom `ANTHROPIC_BASE_URL` values. Set
-`ENABLE_TOOL_SEARCH=true` to pass `ToolSearch` and deferred client tools through
-Claudex. App-server inherits the user's Codex web-search mode; when disabled, search
-falls back to Claude Code's approved `WebSearch` tool on Haiku. Plugins, connectors,
-and standalone MCP servers remain disabled for every GPT thread.
+### 2. Get Claudex ready
 
-## Commands
+From this checkout:
 
-| Command         | Purpose                           |
-| --------------- | --------------------------------- |
-| `bun run dev`   | Run the local server              |
-| `bun run fmt`   | Format authored files with Oxfmt  |
-| `bun run check` | Type-check with TypeScript 7      |
-| `bun run lint`  | Lint source with Oxlint           |
-| `bun test`      | Run focused unit tests            |
-| `bun run build` | Type-check and compile the server |
+```sh
+bun install --frozen-lockfile
+```
 
-The protocol boundary and scope decisions are recorded in `docs/architecture.md`.
+The lockfile is part of the project. Keep the frozen install; it prevents a casual
+dependency update from becoming part of your first run.
+
+### 3. Start the local bridge
+
+Terminal one:
+
+```sh
+bun run dev
+```
+
+Wait for a `server.ready` message. The default listener is:
+
+```text
+http://127.0.0.1:8787
+```
+
+Claudex initializes Codex and checks authentication before opening that listener. If
+startup fails, fix the client login or `PATH` issue first; Claude Code cannot connect
+to a bridge that never became ready. A quick health check is:
+
+```sh
+curl http://127.0.0.1:8787/health
+```
+
+Expected response:
+
+```json
+{ "status": "ok" }
+```
+
+### 4. Point Claude Code at Claudex once
+
+Claude Code can load these values from its settings, so you do not need to export
+three variables every time you open a terminal. The recommended personal setup is
+`~/.claude/settings.json`, which applies to your Claude Code sessions across projects.
+
+Add this `env` object to that file. If the file already has settings, merge this object
+into it instead of replacing the file:
+
+```json
+{
+	"env": {
+		"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+		"ANTHROPIC_AUTH_TOKEN": "local",
+		"ANTHROPIC_MODEL": "gpt-5.6-luna"
+	}
+}
+```
+
+For a repo-specific setup, use `.claude/settings.local.json` at the repository root
+instead. This is useful when you want normal Claude models everywhere else. Keep the
+file out of version control; it is a personal machine setting, not project source.
+
+With either setup, start the bridge in terminal one and run Claude Code normally in
+terminal two:
+
+```sh
+claude
+```
+
+`local` is the token Claudex expects for its loopback endpoint. It is not your
+Anthropic or OpenAI credential.
+
+Claude Code's [`settings.json` documentation](https://code.claude.com/docs/en/settings)
+covers the available user, project, and local scopes. After editing settings, use
+`/status` inside Claude Code to confirm the file was loaded.
+
+To try another gateway model, change only `ANTHROPIC_MODEL`:
+
+| Gateway route        | Model id                         |
+| -------------------- | -------------------------------- |
+| Sol                  | `gpt-5.6-sol`                    |
+| Terra                | `gpt-5.6-terra`                  |
+| Luna                 | `gpt-5.6-luna`                   |
+| Long-context variant | Append `-1m[1m]` to the model id |
+
+The model picker can also discover the gateway models through `GET /v1/models`.
+Use the ids shown there rather than older `anthropic-gpt-*` aliases.
+
+### 5. Make one small request
+
+After restarting Claude Code, verify the complete path with a tiny prompt:
+
+```sh
+claude -p 'Reply with exactly CLAUDEX_OK. Do not use tools.'
+```
+
+If the response is `CLAUDEX_OK`, Claude Code reached the local bridge, Claudex reached
+Codex, and the response made the trip back through the unchanged Claude Code client.
+
+## What stays the same
+
+- Claude Code remains the agent and the user-facing interface.
+- Claude Code still owns permissions and executes its client-defined tools.
+- Existing prompts, skills, hooks, and project instructions remain in place.
+- Native Claude model names such as `haiku`, `sonnet`, and `opus` remain available.
+- GPT conversations can resume through Claudex across normal turns and restarts.
+
+What changes is the model behind the Anthropic-compatible endpoint. That is the point:
+you can test Codex without first migrating every surrounding piece of your workflow.
+
+## Optional server switches
+
+Claudex has useful defaults. These variables control the bridge process itself; they
+are not required for the Claude Code setup above.
+
+| Variable                   | Purpose                                                                  |
+| -------------------------- | ------------------------------------------------------------------------ |
+| `PORT`                     | Run the bridge on another local port, such as `PORT=8790 bun run dev`    |
+| `CLAUDEX_MODEL`            | Set a server-side gateway model override                                 |
+| `CLAUDEX_REASONING_EFFORT` | Set `low`, `medium`, `high`, or `max` for the gateway                    |
+| `ENABLE_TOOL_SEARCH=true`  | Re-enable Claude Code's client-side tool discovery for a custom endpoint |
+
+If you change `PORT`, change `ANTHROPIC_BASE_URL` to match it. Keep the address on
+`127.0.0.1` unless you have a specific reason to expose the service; the default is
+local on purpose.
+
+## Troubleshooting
+
+### Claudex exits before `server.ready`
+
+Usually one of the two clients is not available to the process that launched Bun.
+Check `command -v claude`, complete the Claude Code sign-in, and run `codex --login`.
+If you use multiple shells, compare their `PATH`, `HOME`, and `CODEX_HOME` values.
+
+### Claude Code returns `401`
+
+Make sure the Claude Code process uses the same local token as the bridge:
+
+```sh
+ANTHROPIC_AUTH_TOKEN=local
+```
+
+This is Claudex's local guard, not a provider credential.
+
+### Claude Code cannot connect
+
+Confirm the bridge is still running and that both terminals use the same port:
+
+```sh
+curl http://127.0.0.1:8787/health
+```
+
+For a different port, start with `PORT=<port> bun run dev` and point
+`ANTHROPIC_BASE_URL` at that port.
+
+### Tools or discovery behave differently
+
+Claude Code disables some client-side discovery features when it sees a custom
+`ANTHROPIC_BASE_URL`. Start Claudex with `ENABLE_TOOL_SEARCH=true` when you need that
+behavior. Claude Code still owns the actual tool permission and execution flow.
+
+### Temporary diagnostic override
+
+For a one-off test, you can still override the settings file from the shell. This is
+handy for debugging, but it is intentionally not the normal setup:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \
+ANTHROPIC_AUTH_TOKEN=local \
+ANTHROPIC_MODEL=gpt-5.6-luna \
+claude -p 'Reply with exactly CLAUDEX_OK. Do not use tools.'
+```
+
+## Privacy and boundaries
+
+- The HTTP server binds to loopback by default.
+- Codex authentication stays with Codex's own app-server and `CODEX_HOME`.
+- Claude authentication stays with Claude Code's credential store or the supported
+  environment overrides.
+- Claudex does not log prompts, tool contents, or credentials.
+- A small private config under `~/.claudex` stores the client metadata needed to start;
+  it does not store conversation text.
+
+Treat the local endpoint like any other local development service: do not bind it to a
+public interface unless you have added your own access controls.
+
+## Development commands
+
+```sh
+bun run fmt      # format authored files
+bun run check    # type-check
+bun run lint     # lint source
+bun test         # focused unit tests
+bun run build    # compile the distributable and bundle its Codex sidecar
+```
+
+For the protocol boundary and deeper behavior, see [`docs/architecture.md`](docs/architecture.md).
+For current live Claude Code proof, see [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
