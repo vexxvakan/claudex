@@ -73,15 +73,15 @@ function outputText(text: string): OpenAI.Responses.ResponseOutputText {
 	return { annotations: [], text, type: 'output_text' }
 }
 
-function imageInput(block: Anthropic.ImageBlockParam): Result<OpenAI.Responses.ResponseInputImage> {
-	return ok({
+function imageInput(block: Anthropic.ImageBlockParam): OpenAI.Responses.ResponseInputImage {
+	return {
 		detail: 'auto',
 		image_url:
 			block.source.type === 'url'
 				? block.source.url
 				: `data:${block.source.media_type};base64,${block.source.data}`,
 		type: 'input_image',
-	})
+	}
 }
 
 function documentInput(
@@ -140,12 +140,9 @@ function toolResultOutput(
 				}
 				output.push(inputText(item.text))
 				break
-			case 'image': {
-				const image = imageInput(item)
-				if (!image.ok) return image
-				output.push(image.value)
+			case 'image':
+				output.push(imageInput(item))
 				break
-			}
 			case 'document': {
 				const document = documentInput(item, itemPath)
 				if (!document.ok) return document
@@ -207,15 +204,12 @@ function messageItems(
 				if (message.role === 'assistant') output.push(outputText(block.text))
 				else input.push(inputText(block.text))
 				break
-			case 'image': {
+			case 'image':
 				if (message.role === 'assistant') {
 					return unsupported(`${blockPath}.type`, 'assistant image history')
 				}
-				const image = imageInput(block)
-				if (!image.ok) return image
-				input.push(image.value)
+				input.push(imageInput(block))
 				break
-			}
 			case 'document': {
 				if (message.role === 'assistant') {
 					return unsupported(`${blockPath}.type`, 'assistant document history')

@@ -17,89 +17,54 @@ export interface ModelPricing {
 	readonly outputUsdPerMillion: number
 }
 
-const pricing = {
-	luna: {
-		cachedInputUsdPerMillion: 0.1,
-		inputUsdPerMillion: 1,
-		longContextInputMultiplier: 2,
-		longContextOutputMultiplier: 1.5,
-		longContextThreshold: 272_000,
-		outputUsdPerMillion: 6,
-	},
-	sol: {
-		cachedInputUsdPerMillion: 0.5,
-		inputUsdPerMillion: 5,
-		longContextInputMultiplier: 2,
-		longContextOutputMultiplier: 1.5,
-		longContextThreshold: 272_000,
-		outputUsdPerMillion: 30,
-	},
-	terra: {
-		cachedInputUsdPerMillion: 0.25,
-		inputUsdPerMillion: 2.5,
-		longContextInputMultiplier: 2,
-		longContextOutputMultiplier: 1.5,
-		longContextThreshold: 272_000,
-		outputUsdPerMillion: 15,
-	},
-} as const satisfies Record<string, ModelPricing>
+const modelTiers = [
+	{ cachedInput: 0.5, input: 5, name: 'Sol', output: 30, slug: 'sol' },
+	{ cachedInput: 0.25, input: 2.5, name: 'Terra', output: 15, slug: 'terra' },
+	{ cachedInput: 0.1, input: 1, name: 'Luna', output: 6, slug: 'luna' },
+] as const
 
-export const gatewayModels: readonly GatewayModel[] = [
-	{
-		autoCompactTokenLimit: 200_000,
-		contextWindow: 200_000,
-		description: 'Standard compact context; compacts before the long-context threshold.',
-		displayName: 'GPT 5.6 Sol',
-		id: 'claude-gpt-5.6-sol',
-		pricing: pricing.sol,
-		upstreamId: 'gpt-5.6-sol',
+function modelPricing(
+	cachedInputUsdPerMillion: number,
+	inputUsdPerMillion: number,
+	outputUsdPerMillion: number,
+): ModelPricing {
+	return {
+		cachedInputUsdPerMillion,
+		inputUsdPerMillion,
+		longContextInputMultiplier: 2,
+		longContextOutputMultiplier: 1.5,
+		longContextThreshold: 272_000,
+		outputUsdPerMillion,
+	}
+}
+
+export const gatewayModels: readonly GatewayModel[] = modelTiers.flatMap(
+	({ cachedInput, input, name, output, slug }) => {
+		const id = `claude-gpt-5.6-${slug}`
+		const upstreamId = `gpt-5.6-${slug}`
+		const pricing = modelPricing(cachedInput, input, output)
+		return [
+			{
+				autoCompactTokenLimit: 200_000,
+				contextWindow: 200_000,
+				description: 'Standard compact context; compacts before the long-context threshold.',
+				displayName: `GPT 5.6 ${name}`,
+				id,
+				pricing,
+				upstreamId,
+			},
+			{
+				autoCompactTokenLimit: 1_000_000,
+				contextWindow: 1_050_000,
+				description: '1.05M context with long-context rates above 272K input tokens.',
+				displayName: `GPT 5.6 ${name} [1M]`,
+				id: `${id}-1m[1m]`,
+				pricing,
+				upstreamId,
+			},
+		]
 	},
-	{
-		autoCompactTokenLimit: 1_000_000,
-		contextWindow: 1_050_000,
-		description: '1.05M context with long-context rates above 272K input tokens.',
-		displayName: 'GPT 5.6 Sol [1M]',
-		id: 'claude-gpt-5.6-sol-1m[1m]',
-		pricing: pricing.sol,
-		upstreamId: 'gpt-5.6-sol',
-	},
-	{
-		autoCompactTokenLimit: 200_000,
-		contextWindow: 200_000,
-		description: 'Standard compact context; compacts before the long-context threshold.',
-		displayName: 'GPT 5.6 Terra',
-		id: 'claude-gpt-5.6-terra',
-		pricing: pricing.terra,
-		upstreamId: 'gpt-5.6-terra',
-	},
-	{
-		autoCompactTokenLimit: 1_000_000,
-		contextWindow: 1_050_000,
-		description: '1.05M context with long-context rates above 272K input tokens.',
-		displayName: 'GPT 5.6 Terra [1M]',
-		id: 'claude-gpt-5.6-terra-1m[1m]',
-		pricing: pricing.terra,
-		upstreamId: 'gpt-5.6-terra',
-	},
-	{
-		autoCompactTokenLimit: 200_000,
-		contextWindow: 200_000,
-		description: 'Standard compact context; compacts before the long-context threshold.',
-		displayName: 'GPT 5.6 Luna',
-		id: 'claude-gpt-5.6-luna',
-		pricing: pricing.luna,
-		upstreamId: 'gpt-5.6-luna',
-	},
-	{
-		autoCompactTokenLimit: 1_000_000,
-		contextWindow: 1_050_000,
-		description: '1.05M context with long-context rates above 272K input tokens.',
-		displayName: 'GPT 5.6 Luna [1M]',
-		id: 'claude-gpt-5.6-luna-1m[1m]',
-		pricing: pricing.luna,
-		upstreamId: 'gpt-5.6-luna',
-	},
-]
+)
 
 const oneMillionContextSuffix = '[1m]'
 
