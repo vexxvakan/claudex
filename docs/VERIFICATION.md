@@ -535,3 +535,21 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
 - Both temporary server/app-server process trees stopped and port `8795` closed. Frozen
   install, scoped formatting, typecheck, lint, 68 focused tests with 255 assertions,
   compiled build, and `git diff --check` passed. The bundle fell from 159 to 143 modules.
+
+### 2026-07-19 Claude Code context accounting follow-up
+
+- In a fresh Claude Code `2.1.215` TTY, the status-line input started at zero while
+  `/context` estimated `24.5k/1m`: 1.9k system prompt, 19.3k system tools, 2.5k skill
+  descriptions, and 854 message tokens. These are separate paths before the first
+  provider response.
+- A read-only repository scan used six app-server completions. The final completion
+  reported 56,414 input tokens, while their cumulative billable input was 272,954.
+  Every captured status-line update used a latest-completion value; none used the
+  cumulative total.
+- After the response, `/context` rendered the same `56.4k/1m`. It retained the static
+  category estimates and assigned the authoritative remainder, 33k, to Messages.
+  A separate 56,079-token title request did not overwrite the interactive status.
+- The authenticated process snapshot reached 339,537 input tokens across three turns.
+  That aggregate is intentionally distinct from context occupancy. The current
+  `tokenUsage.last` mapping and its focused two-completion test need no further code
+  change.
