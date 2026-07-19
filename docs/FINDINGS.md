@@ -424,9 +424,11 @@ harness failure:
 
 The bridge now adopts a matching early turn ID, rejects conflicting startup IDs,
 expires pending calls on premature completion, and removes an adopted mapping if turn
-startup fails. Local error-level logs distinguish `invalid_params`, `unknown_turn`,
-`unknown_namespace`, `unregistered_tool`, `invalid_dispatch`, `incomplete_batch`,
-`cross_batch_result`, `unmatched_continuation`, `premature_completion`, and `timeout`.
+startup fails. A premature completion is logged as `codex.turn.premature` with the
+pending tool count; actual request failures remain `codex.tool.reject`. Local error-level
+logs distinguish `invalid_params`, `unknown_turn`, `unknown_namespace`,
+`unregistered_tool`, `invalid_dispatch`, `incomplete_batch`, `cross_batch_result`,
+`unmatched_continuation`, `premature_completion`, and `timeout`.
 Call, thread, and turn identifiers remain shortened hashes; tool names, schemas,
 arguments, and results are not logged. The app-server JSON-RPC response remains the
 generic `-32603 Client tool failed`, so private diagnostic detail is not sent upstream.

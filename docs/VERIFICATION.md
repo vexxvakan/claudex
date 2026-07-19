@@ -594,6 +594,19 @@ earlier history before retrying.` Claudex discarded that protocol field, emitted
   stopped, and port `18797` closed. Frozen install, formatting, typecheck, lint, 75
   tests with 266 assertions, compiled build, and `git diff --check` passed.
 
+### 2026-07-19 Premature completion diagnostic
+
+- A focused regression now covers Codex completion while a client tool request is
+  pending. Claudex expires the request, emits `codex.turn.premature` with the pending
+  tool count at error severity, and accepts a matching late Claude tool result through
+  historical recovery without emitting `codex.tool.reject`.
+- Formatter, typecheck, lint, 78 tests with 301 assertions, compiled build, and
+  `git diff --check` passed.
+- An isolated server on port `8797` passed `/health`, but Claude Code retried an
+  `unknown` API failure before issuing a tool call, so this run provides no live
+  tool-ordering proof. The temporary server and Claude process were stopped; the
+  existing `8787` server was not touched.
+
 ### 2026-07-19 Recovered tool-result history
 
 - Claude Code's persisted transcript recorded `ConnectionRefused` before the gateway

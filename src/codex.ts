@@ -859,10 +859,20 @@ export class CodexBridge {
 	#complete(params: unknown): void {
 		const active = this.#active(params)
 		if (active === undefined) return
-		const premature = active.bridge.pendingCount > 0
+		const pendingToolCount = active.bridge.pendingToolCount
+		const premature = pendingToolCount > 0
 		if (premature) {
 			active.bridge.expire()
-			this.#logToolReject(active, params, 'premature_completion')
+			this.#options.logger?.(
+				'codex.turn.premature',
+				{
+					pending_tool_count: pendingToolCount,
+					reason: 'premature_completion',
+					thread_id: this.#registry.hash(active.record.threadId).slice(0, 12),
+					turn_id: this.#registry.hash(active.turnId).slice(0, 12),
+				},
+				'error',
+			)
 		}
 		const turn = isRecord(params) && isRecord(params.turn) ? params.turn : undefined
 		if (!premature && turn !== undefined && turn.status === 'completed') {

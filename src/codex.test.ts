@@ -520,11 +520,57 @@ test('fails a pending tool call when its Codex turn completes early', async () =
 		contentItems: [{ text: 'Claude client tool results timed out.', type: 'inputText' }],
 		success: false,
 	})
-	expect(logs.find(([event]) => event === 'codex.tool.reject')?.[1]).toEqual(
-		expect.objectContaining({ reason: 'premature_completion' }),
-	)
-	expect(logs.some(([event]) => event === 'codex.turn.complete')).toBe(false)
-	if (result.ok) await events(result.value)
+	expect(logs.find(([event]) => event === 'codex.turn.premature')).toEqual([
+		'codex.turn.premature',
+		expect.objectContaining({ pending_tool_count: 1, reason: 'premature_completion' }),
+		'error',
+	])
+	expect(logs.some(([event]) => event === 'codex.tool.reject')).toBe(false)
+	if (!result.ok) return
+	const firstEvents = await events(result.value)
+	const toolUse = firstEvents.find(
+		(event) =>
+			(event as { content_block?: { id?: string; type?: string } }).content_block?.type ===
+			'tool_use',
+	) as { content_block?: { id?: string } } | undefined
+	expect(toolUse?.content_block?.id).toBeString()
+	const recovered = await bridge.createMessage({
+		...baseRequest,
+		messages: [
+			...baseRequest.messages,
+			{
+				content: [
+					{ id: toolUse?.content_block?.id ?? '', input: {}, name: 'Glob', type: 'tool_use' },
+				],
+				role: 'assistant',
+			},
+			{
+				content: [
+					{
+						content: 'expired result',
+						tool_use_id: toolUse?.content_block?.id ?? '',
+						type: 'tool_result',
+					},
+				],
+				role: 'user',
+			},
+		],
+	})
+	expect(recovered.ok).toBe(true)
+	if (recovered.ok) {
+		app.notifications.get('item/agentMessage/delta')?.({
+			delta: 'recovered',
+			itemId: 'item-recovered',
+			threadId: 'thread-1',
+			turnId: 'turn-1',
+		})
+		app.notifications.get('turn/completed')?.({
+			threadId: 'thread-1',
+			turn: { id: 'turn-1', status: 'completed' },
+		})
+		await events(recovered.value)
+	}
+	expect(logs.some(([event]) => event === 'codex.turn.complete')).toBe(true)
 })
 
 test('reports a client tool timeout as an error', async () => {
