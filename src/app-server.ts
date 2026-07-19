@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 
 import type { RuntimeLogLevel } from './log.ts'
 import { type Result, fail, ok } from './result.ts'
@@ -39,7 +40,10 @@ export interface AppServerDiagnostic {
 
 export interface AppServerOptions {
 	readonly executable?: string
-	readonly spawn?: (command: readonly string[]) => AppServerProcess
+	readonly spawn?: (
+		command: readonly string[],
+		environment: Readonly<Record<string, string | undefined>>,
+	) => AppServerProcess
 	readonly onExit?: (code: number) => void
 	readonly onStderr?: (diagnostic: AppServerDiagnostic) => void
 }
@@ -120,9 +124,13 @@ export function resolveCodexExecutable(): Result<string> {
 	}
 }
 
-function defaultSpawn(command: readonly string[]): AppServerProcess {
+function defaultSpawn(
+	command: readonly string[],
+	environment: Readonly<Record<string, string | undefined>>,
+): AppServerProcess {
 	return Bun.spawn({
 		cmd: [...command],
+		env: { ...environment },
 		stderr: 'pipe',
 		stdin: 'pipe',
 		stdout: 'pipe',
@@ -130,7 +138,7 @@ function defaultSpawn(command: readonly string[]): AppServerProcess {
 }
 
 function redactDiagnostic(value: string): string {
-	const redacted = value
+	const redacted = stripVTControlCharacters(value)
 		.replace(/\s+/g, ' ')
 		.replace(/"(?:\\.|[^"\\])*"/g, '"[redacted]"')
 		.replace(/'(?:\\.|[^'\\])*'/g, "'[redacted]'")
@@ -145,29 +153,42 @@ function redactDiagnostic(value: string): string {
 	return redacted.length > 500 ? `${redacted.slice(0, 497)}...` : redacted
 }
 
-export function parseDiagnostic(line: string): AppServerDiagnostic {
-	const matched = line.match(
-		/^\d{4}-\d{2}-\d{2}T\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_.:-]+):\s*(.*)$/,
-	)
-	const severity = matched?.[1]
-	const target = matched?.[2]
-	const body = matched?.[3]
-	if (severity === undefined || target === undefined || body === undefined) {
-		return {
-			level: 'warning',
-			message: 'Codex emitted an unstructured stderr diagnostic',
-			target: 'unknown',
-		}
-	}
-	const error = body.lastIndexOf('error=')
-	const separator = body.lastIndexOf(': ')
-	const message = redactDiagnostic(
-		body.slice(error >= 0 ? error + 'error='.length : separator >= 0 ? separator + 2 : 0),
-	)
+function rawDiagnostic(line: string): AppServerDiagnostic {
+	const message = redactDiagnostic(line)
 	return {
-		level: severity === 'ERROR' ? 'error' : severity === 'WARN' ? 'warning' : 'info',
+		level: 'error',
 		message: message.length > 0 ? message : 'Codex emitted an empty stderr diagnostic',
-		target,
+		target: 'unknown',
+	}
+}
+
+export function parseDiagnostic(line: string): AppServerDiagnostic {
+	let value: unknown
+	try {
+		value = JSON.parse(line)
+	} catch {
+		return rawDiagnostic(line)
+	}
+	if (!isRecord(value) || !isRecord(value.fields)) return rawDiagnostic(line)
+	const message =
+		typeof value.fields.error === 'string'
+			? value.fields.error
+			: typeof value.fields.message === 'string'
+				? value.fields.message
+				: undefined
+	if (message === undefined) return rawDiagnostic(line)
+	const redacted = redactDiagnostic(message)
+	return {
+		level:
+			value.level === 'ERROR'
+				? 'error'
+				: value.level === 'WARN'
+					? 'warning'
+					: value.level === 'INFO' || value.level === 'DEBUG' || value.level === 'TRACE'
+						? 'info'
+						: 'error',
+		message: redacted.length > 0 ? redacted : 'Codex emitted an empty stderr diagnostic',
+		target: typeof value.target === 'string' ? redactDiagnostic(value.target) : 'unknown',
 	}
 }
 
@@ -389,7 +410,7 @@ export async function startAppServer(
 	const resolved =
 		options.executable === undefined ? resolveCodexExecutable() : ok(options.executable)
 	if (!resolved.ok) return resolved
-	const process = (options.spawn ?? defaultSpawn)([
+	const command = [
 		resolved.value,
 		'app-server',
 		'--stdio',
@@ -413,7 +434,8 @@ export async function startAppServer(
 		'multi_agent',
 		'--disable',
 		'multi_agent_v2',
-	])
+	]
+	const process = (options.spawn ?? defaultSpawn)(command, { ...Bun.env, LOG_FORMAT: 'json' })
 	const client = new Connection(process, options)
 	try {
 		await client.request('initialize', {

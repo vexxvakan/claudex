@@ -57,8 +57,9 @@
 ## Tool bridge
 
 - Claude tools are registered as app-server dynamic tools. Codex shell, patch,
-  environment, `multi_agent`, and `multi_agent_v2` are disabled when the child starts;
-  only Claude Code owns subagent lifecycle through its client-defined Agent tool.
+  environment, `multi_agent`, and `multi_agent_v2` are disabled at child startup and
+  again in every thread configuration; only Claude Code owns subagent lifecycle through
+  its client-defined Agent tool.
   App-server inherits web-search policy from the effective user and project
   `CODEX_HOME` configuration; Claudex does not override it.
 - Before each new or resumed model turn, Claudex refreshes effective Codex config.
@@ -116,6 +117,9 @@
 - JSON-RPC errors and model failures become sanitized Anthropic errors. Raw JSON-RPC
   payloads, prompts, identifiers, tool content, rollout paths, and credentials do not
   enter logs or client errors.
+- App-server emits native JSON diagnostics on stderr. Claudex preserves their level,
+  target, and sanitized message; malformed lines retain sanitized source text at error
+  severity instead of becoming content-free warnings.
 - Runtime events use a small local formatter. The default output has RFC 3339 timestamps,
   severity icons, category-specific colors, and a compact event header. Structured fields
   render as a syntax-highlighted, two-space-indented tree below it.

@@ -73,14 +73,23 @@ test('resolves the native executable from the pinned Codex package', () => {
 
 const forkError =
 	'Full-history forked agents inherit the parent agent type, model, and reasoning effort; omit agent_type, model, and reasoning_effort, or spawn without a full-history fork.'
+const codexLog = (
+	level: string,
+	fields: Readonly<Record<string, string>>,
+	target: string,
+): string => JSON.stringify({ fields, level, target })
 
 test.each([
 	[
-		`2026-07-19T09:35:49.776Z ERROR codex_core::tools::router: request{input="private prompt"}: dispatch: error=${forkError}`,
+		codexLog('ERROR', { error: forkError, input: 'private prompt' }, 'codex_core::tools::router'),
 		{ level: 'error', message: forkError, target: 'codex_core::tools::router' },
 	],
 	[
-		'2026-07-19T09:35:49.964Z WARN codex_protocol::openai_models: request{token=private}: Model personality requested',
+		codexLog(
+			'WARN',
+			{ message: 'Model personality requested', token: 'private' },
+			'codex_protocol::openai_models',
+		),
 		{
 			level: 'warning',
 			message: 'Model personality requested',
@@ -88,7 +97,14 @@ test.each([
 		},
 	],
 	[
-		'2026-07-19T09:35:50.000Z ERROR codex_core::tools::router: error=failed Authorization: Bearer private token=private at /root/private/file with "prompt"',
+		codexLog(
+			'ERROR',
+			{
+				error:
+					'failed Authorization: Bearer private token=private at /root/private/file with "prompt"',
+			},
+			'codex_core::tools::router',
+		),
 		{
 			level: 'error',
 			message: 'failed Authorization: [redacted] token=[redacted] at [path] with "[redacted]"',
@@ -98,8 +114,16 @@ test.each([
 	[
 		'private prompt token=private',
 		{
-			level: 'warning',
-			message: 'Codex emitted an unstructured stderr diagnostic',
+			level: 'error',
+			message: 'private prompt token=[redacted]',
+			target: 'unknown',
+		},
+	],
+	[
+		`2026-07-19T10:17:43.813702591Z ERROR codex_core::tools::router: error=${forkError}`,
+		{
+			level: 'error',
+			message: `2026-07-19T10:17:43.813702591Z ERROR codex_core::tools::router: error=${forkError}`,
 			target: 'unknown',
 		},
 	],
@@ -110,15 +134,18 @@ test.each([
 test('initializes experimental app-server and handles a suspended server request', async () => {
 	const process = new FakeProcess()
 	let spawnArguments: readonly string[] = []
+	let spawnEnvironment: Readonly<Record<string, string | undefined>> = {}
 	const started = await startAppServer({
 		executable: '/fake/codex',
-		spawn: (argv) => {
+		spawn: (argv, environment) => {
 			spawnArguments = argv
+			spawnEnvironment = environment
 			return process
 		},
 	})
 	expect(started.ok).toBe(true)
 	if (!started.ok) return
+	expect(spawnEnvironment.LOG_FORMAT).toBe('json')
 	expect(spawnArguments).not.toContain('web_search="disabled"')
 	expect(spawnArguments).toEqual(
 		expect.arrayContaining([

@@ -570,3 +570,24 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
 - The temporary Claude task and compiled server were removed, and port `8796` closed.
   Formatting, typecheck, lint, 72 tests with 259 assertions, compiled build, and
   `git diff --check` passed.
+
+### 2026-07-19 Native stderr and dual agent isolation
+
+- The repeated hidden event at `10:17:43.813702591Z` was the same full-history fork
+  `ERROR` from `codex_core::tools::router`. The first parser rejected its stderr
+  representation, discarded the text, and downgraded the fallback to a warning.
+- App-server now starts with its native `LOG_FORMAT=json`. Structured `ERROR`, `WARN`,
+  and informational events retain their severity, target, and sanitized `error` or
+  `message` field. A malformed or non-JSON line retains its sanitized source text and
+  is emitted as an error instead of a content-free warning.
+- Process flags alone did not prevent the live app-server PID from recording another
+  router fork error after restart. Both multi-agent features are now disabled in every
+  `thread/start` and `thread/resume` configuration as well as at child startup.
+- A compiled isolated server on port `8796` exposed `LOG_FORMAT=json` in the child
+  environment. Claude Code `2.1.215` completed one client Agent task with exact child
+  text `CLAUDE_CLIENT_AGENT_JSON_OK` and parent text `CLAUDEX_PARENT_JSON_OK`. The child
+  arrived as a separate gateway request and the parent suspended and resumed. The
+  isolated Codex process recorded no error or router event during the proof.
+- The temporary Claude task and compiled server were removed. A separate Bun server
+  opened port `8796` afterward and was left untouched. Formatting, typecheck, lint,
+  73 tests with 261 assertions, compiled build, and `git diff --check` passed.

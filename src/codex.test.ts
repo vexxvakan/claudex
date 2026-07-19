@@ -88,6 +88,8 @@ test('starts one persistent app-server thread with client and parallel tools', a
 			config: expect.objectContaining({
 				features: expect.objectContaining({
 					apps: false,
+					multi_agent: false,
+					multi_agent_v2: false,
 					plugins: false,
 					remote_plugin: false,
 				}),
@@ -605,7 +607,12 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 	expect(resumed?.params).toEqual(
 		expect.objectContaining({
 			config: expect.objectContaining({
-				features: expect.objectContaining({ apps: false, plugins: false }),
+				features: expect.objectContaining({
+					apps: false,
+					multi_agent: false,
+					multi_agent_v2: false,
+					plugins: false,
+				}),
 				mcp_servers: { standalone: { enabled: false } },
 				model_auto_compact_token_limit: 200_000,
 				model_context_window: 200_000,
