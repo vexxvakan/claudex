@@ -629,3 +629,20 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
   exact text `CLAUDEX_TOOL_RECOVERY_OK`. The server process group was stopped and port
   `18798` closed. Formatting, typecheck, lint, 75 tests with 266 assertions, compiled
   build, and `git diff --check` passed.
+
+### 2026-07-19 Commentary and reasoning visibility
+
+- The pinned app-server protocol places `commentary` and `final_answer` phases on agent
+  message lifecycle items, not their text deltas. Before the fix, a direct isolated
+  turn merged both phases into one Anthropic text block.
+- Claudex now ends the active text block when each agent message item completes. An
+  isolated Claude Code `2.1.215` TTY painted `COMMENTARY_TTY_OK` while the turn was
+  active, then painted `FINAL_TTY_OK` as the final answer. Its machine-readable stream
+  likewise separated both assistant events and retained only the final text as result.
+- Direct `gpt-5.6-terra` probes at `xhigh` effort emitted a completed reasoning item
+  with an empty summary under both `concise` and `detailed` summary requests. There was
+  no reasoning summary text for Claudex to forward, so the adapter does not fabricate
+  one from commentary or elapsed time.
+- The temporary Claude Code session and server process group were stopped, and port
+  `18799` closed. Formatting, typecheck, lint, 75 tests with 267 assertions, compiled
+  build, and `git diff --check` passed.

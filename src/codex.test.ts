@@ -126,7 +126,7 @@ test('starts one persistent app-server thread with client and parallel tools', a
 	expect(output.some((event) => JSON.stringify(event).includes('"text":"done"'))).toBe(true)
 })
 
-test('translates reasoning summaries and Anthropic token accounting', async () => {
+test('preserves agent message boundaries with reasoning and token accounting', async () => {
 	const app = new FakeApp()
 	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
 	const bridge = new CodexBridge(app, {
@@ -143,8 +143,19 @@ test('translates reasoning summaries and Anthropic token accounting', async () =
 		turnId: 'turn-1',
 	})
 	app.notifications.get('item/agentMessage/delta')?.({
-		delta: 'done',
+		delta: 'Checking the files.',
 		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('item/completed')?.({
+		item: { phase: 'commentary', type: 'agentMessage' },
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'done',
+		itemId: 'item-2',
 		threadId: 'thread-1',
 		turnId: 'turn-1',
 	})
@@ -173,6 +184,11 @@ test('translates reasoning summaries and Anthropic token accounting', async () =
 			type: 'content_block_delta',
 		}),
 	)
+	expect(output).toContainEqual({
+		delta: { text: 'done', type: 'text_delta' },
+		index: 2,
+		type: 'content_block_delta',
+	})
 	expect(output).toContainEqual({
 		delta: { stop_reason: 'end_turn', stop_sequence: null },
 		type: 'message_delta',

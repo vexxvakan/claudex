@@ -155,6 +155,10 @@ class Segment {
 		})
 	}
 
+	messageEnd(): void {
+		if (!this.#closed && this.#activeType === 'text') this.#stopActive()
+	}
+
 	thinking(delta: string): void {
 		if (this.#closed || delta.length === 0) return
 		if (this.#activeType !== undefined && this.#activeType !== 'thinking') this.#stopActive()
@@ -516,6 +520,10 @@ export class CodexBridge {
 			if (active !== undefined && isRecord(params) && typeof params.delta === 'string') {
 				active.segment?.text(params.delta)
 			}
+		})
+		app.onNotification('item/completed', (params) => {
+			if (!isRecord(params) || !isRecord(params.item) || params.item.type !== 'agentMessage') return
+			this.#active(params)?.segment?.messageEnd()
 		})
 		app.onNotification('item/reasoning/summaryTextDelta', (params) => {
 			const active = this.#active(params)
