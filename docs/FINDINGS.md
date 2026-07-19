@@ -116,52 +116,52 @@ At `2026-07-19T12:51:55.958Z`, `GET /v1/claudex/usage` returned:
 
 ```json
 {
-  "cache_read_input_tokens": 9939456,
-  "estimated_cost_usd": 10.6887649,
-  "input_tokens": 1046229,
-  "output_tokens": 35443,
-  "total_input_tokens": 10985685,
-  "turns": 13,
-  "models": [
-    {
-      "cache_read_input_tokens": 6796544,
-      "estimated_cost_usd": 7.0611895,
-      "input_tokens": 735967,
-      "model": "gpt-5.6-terra-1m[1m]",
-      "output_tokens": 25334,
-      "total_input_tokens": 7532511,
-      "turns": 5
-    },
-    {
-      "cache_read_input_tokens": 1620992,
-      "estimated_cost_usd": 1.592615,
-      "input_tokens": 158934,
-      "model": "gpt-5.6-terra",
-      "output_tokens": 5033,
-      "total_input_tokens": 1779926,
-      "turns": 4
-    },
-    {
-      "cache_read_input_tokens": 674816,
-      "estimated_cost_usd": 0.2352114,
-      "input_tokens": 69550,
-      "model": "gpt-5.6-luna",
-      "output_tokens": 2079,
-      "total_input_tokens": 744366,
-      "turns": 2
-    },
-    {
-      "cache_read_input_tokens": 847104,
-      "estimated_cost_usd": 1.799749,
-      "input_tokens": 81778,
-      "model": "gpt-5.6-sol",
-      "output_tokens": 2997,
-      "total_input_tokens": 928882,
-      "turns": 2
-    }
-  ],
-  "started_at": "2026-07-19T12:25:54.634Z",
-  "updated_at": "2026-07-19T12:51:55.958Z"
+	"cache_read_input_tokens": 9939456,
+	"estimated_cost_usd": 10.6887649,
+	"input_tokens": 1046229,
+	"output_tokens": 35443,
+	"total_input_tokens": 10985685,
+	"turns": 13,
+	"models": [
+		{
+			"cache_read_input_tokens": 6796544,
+			"estimated_cost_usd": 7.0611895,
+			"input_tokens": 735967,
+			"model": "gpt-5.6-terra-1m[1m]",
+			"output_tokens": 25334,
+			"total_input_tokens": 7532511,
+			"turns": 5
+		},
+		{
+			"cache_read_input_tokens": 1620992,
+			"estimated_cost_usd": 1.592615,
+			"input_tokens": 158934,
+			"model": "gpt-5.6-terra",
+			"output_tokens": 5033,
+			"total_input_tokens": 1779926,
+			"turns": 4
+		},
+		{
+			"cache_read_input_tokens": 674816,
+			"estimated_cost_usd": 0.2352114,
+			"input_tokens": 69550,
+			"model": "gpt-5.6-luna",
+			"output_tokens": 2079,
+			"total_input_tokens": 744366,
+			"turns": 2
+		},
+		{
+			"cache_read_input_tokens": 847104,
+			"estimated_cost_usd": 1.799749,
+			"input_tokens": 81778,
+			"model": "gpt-5.6-sol",
+			"output_tokens": 2997,
+			"total_input_tokens": 928882,
+			"turns": 2
+		}
+	],
+	"started_at": "2026-07-19T12:25:54.634Z",
+	"updated_at": "2026-07-19T12:51:55.958Z"
 }
 ```
 
@@ -170,7 +170,7 @@ This is process-session aggregate telemetry. It demonstrates that the gateway is
 The final health probe returned:
 
 ```json
-{"status":"ok"}
+{ "status": "ok" }
 ```
 
 ---
@@ -179,18 +179,18 @@ The final health probe returned:
 
 The following locations are the current implementation and focused-test map:
 
-| Area | Location | Relevance |
-| --- | --- | --- |
-| JSON-RPC transport | `src/app-server.ts:202-400` | Dispatches server requests and converts handler rejection to generic JSON-RPC `-32603 Client tool failed`. |
-| App-server initialization | `src/app-server.ts:407-458` | Starts the child, enables `experimentalApi`, and performs initialize/account/config sequencing. |
-| Reserved wrapper schemas | `src/dynamic-tools.ts:61-90` | Defines `claude_tool` and `claude_parallel`. |
-| Anthropic-to-dynamic conversion | `src/dynamic-tools.ts:135-214` | Selects valid custom tools and builds app-server dynamic-tool specs. |
-| Registration and call validation | `src/dynamic-tools.ts:216-287` | Validates namespace, direct calls, wrapper arguments, and parallel children. |
-| Tool-result continuation | `src/dynamic-tools.ts:289-420` | Suspends/resumes calls, aggregates batches, handles discovery, and expires pending calls. |
-| Event wiring | `src/codex.ts:496-567` | Registers app-server notifications and `item/tool/call` request handling. |
-| Thread/turn startup | `src/codex.ts:577-788` | Creates/resumes a thread and passes `dynamicTools` on `thread/start`. |
-| Active-turn cleanup | `src/codex.ts:826-920` | Resolves completion, tool-call suspension, timeout, and response finalization. |
-| Tests | `src/app-server.test.ts:134-208`, `src/dynamic-tools.test.ts:32-318`, `src/codex.test.ts:78-127`, `src/codex.test.ts:280-420`, `src/codex.test.ts:546-641` | Cover core bridge mechanics, but not a live exact Glob/Grep stress case. |
+| Area                             | Location                                                                                                                                                   | Relevance                                                                                                  |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| JSON-RPC transport               | `src/app-server.ts:202-400`                                                                                                                                | Dispatches server requests and converts handler rejection to generic JSON-RPC `-32603 Client tool failed`. |
+| App-server initialization        | `src/app-server.ts:407-458`                                                                                                                                | Starts the child, enables `experimentalApi`, and performs initialize/account/config sequencing.            |
+| Reserved wrapper schemas         | `src/dynamic-tools.ts:61-90`                                                                                                                               | Defines `claude_tool` and `claude_parallel`.                                                               |
+| Anthropic-to-dynamic conversion  | `src/dynamic-tools.ts:135-214`                                                                                                                             | Selects valid custom tools and builds app-server dynamic-tool specs.                                       |
+| Registration and call validation | `src/dynamic-tools.ts:216-287`                                                                                                                             | Validates namespace, direct calls, wrapper arguments, and parallel children.                               |
+| Tool-result continuation         | `src/dynamic-tools.ts:289-420`                                                                                                                             | Suspends/resumes calls, aggregates batches, handles discovery, and expires pending calls.                  |
+| Event wiring                     | `src/codex.ts:496-567`                                                                                                                                     | Registers app-server notifications and `item/tool/call` request handling.                                  |
+| Thread/turn startup              | `src/codex.ts:577-788`                                                                                                                                     | Creates/resumes a thread and passes `dynamicTools` on `thread/start`.                                      |
+| Active-turn cleanup              | `src/codex.ts:826-920`                                                                                                                                     | Resolves completion, tool-call suspension, timeout, and response finalization.                             |
+| Tests                            | `src/app-server.test.ts:134-208`, `src/dynamic-tools.test.ts:32-318`, `src/codex.test.ts:78-127`, `src/codex.test.ts:280-420`, `src/codex.test.ts:546-641` | Cover core bridge mechanics, but not a live exact Glob/Grep stress case.                                   |
 
 ### Confirmed bridge behavior
 
@@ -279,15 +279,15 @@ The workflow journals also contain no raw client-tool event stream, gateway log 
 
 These are intentionally unconfirmed. A repair must not be selected until one is reproduced.
 
-| Hypothesis | Why it is plausible | Required evidence |
-| --- | --- | --- |
-| Invalid declaration at thread start | Invalid/missing `name` or `input_schema` is skipped; native tools are disabled. | Exact valid Glob/Grep declarations appear in `thread/start.dynamicTools`. |
-| Deferred discovery gate not satisfied | Custom ToolSearch needs both `tool_reference` and matching continuation definitions. | Positive and two negative ToolSearch continuation cases. |
-| Invalid dispatch shape | Wrapper/parallel validation rejects malformed inputs, reserved children, unregistered children, or bad namespaces. | A redacted reason code and externally observed JSON-RPC result for each variant. |
-| Result-batch continuation failure | Parallel calls require every member of one active batch; stale/orphan results are rejected. | Correlated tool-use ids and one complete matching result batch. |
-| Early `item/tool/call` race | A tool request before `turn/start` maps the active turn can be rejected as unknown. | Deterministic test injecting call-before-registration and matching external symptom. |
-| Premature completion race | `turn/completed` before tool-result continuation may clear active state. | Deterministic test injecting completion-before-continuation and matching external symptom. |
-| Workflow harness unavailable before gateway | `tools.Grep is not a function` and unavailable direct tools can arise in the workflow agent surface itself. | Raw direct-host traces demonstrating the failed call never reaches Claudex, or a correlated request proving it does. |
+| Hypothesis                                  | Why it is plausible                                                                                                | Required evidence                                                                                                    |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| Invalid declaration at thread start         | Invalid/missing `name` or `input_schema` is skipped; native tools are disabled.                                    | Exact valid Glob/Grep declarations appear in `thread/start.dynamicTools`.                                            |
+| Deferred discovery gate not satisfied       | Custom ToolSearch needs both `tool_reference` and matching continuation definitions.                               | Positive and two negative ToolSearch continuation cases.                                                             |
+| Invalid dispatch shape                      | Wrapper/parallel validation rejects malformed inputs, reserved children, unregistered children, or bad namespaces. | A redacted reason code and externally observed JSON-RPC result for each variant.                                     |
+| Result-batch continuation failure           | Parallel calls require every member of one active batch; stale/orphan results are rejected.                        | Correlated tool-use ids and one complete matching result batch.                                                      |
+| Early `item/tool/call` race                 | A tool request before `turn/start` maps the active turn can be rejected as unknown.                                | Deterministic test injecting call-before-registration and matching external symptom.                                 |
+| Premature completion race                   | `turn/completed` before tool-result continuation may clear active state.                                           | Deterministic test injecting completion-before-continuation and matching external symptom.                           |
+| Workflow harness unavailable before gateway | `tools.Grep is not a function` and unavailable direct tools can arise in the workflow agent surface itself.        | Raw direct-host traces demonstrating the failed call never reaches Claudex, or a correlated request proving it does. |
 
 ---
 
@@ -387,6 +387,51 @@ A fix can be considered verified only when all applicable conditions hold:
 6. A bounded real Claude Code request through Claudex completes with correlated gateway/request evidence and response evidence.
 7. Any code change is limited to the reproduced cause, preserves Claude Code tool authority, passes the focused tests, and makes the previously failing bounded scenario succeed.
 
-### Status
+### Status at handoff
 
 No source change is recommended or implemented from this investigation. The gateway is currently healthy, model traffic is accounted for, and dynamic workflow-agent tool availability remains an unclassified failure requiring the reproduction plan above.
+
+---
+
+## Resolution
+
+The original workflow records contain no failed Glob or Grep tool-use event. The direct
+`TypeError` and unavailable-tool symptoms therefore occurred in the Claude workflow
+surface before Claudex received a tool call. No tool-name special case belongs in the
+gateway.
+
+A controlled Claude Code `2.1.215` run against an isolated current-tree server then
+declared `Agent`, `Glob`, `Grep`, and `Read`. Its Claude-owned subagent produced this
+redacted order:
+
+```text
+Agent/use -> Glob/use + Grep/use -> Grep/result -> Glob/result
+          -> Read/use -> Read/result -> Agent/result
+```
+
+Glob and Grep were both issued before either result. Claudex correlated their
+`claude_parallel` suspend and resume under hashed thread `4011892dedd4` and turn
+`d32ad779d284`, with `tool_call_count: 2` on both events. The parent returned exact
+marker `CLAUDEX_GLOB_GREP_AGENT_OK`. There was no tool rejection or request error.
+
+The investigation did reproduce two bridge defects independently of the original
+harness failure:
+
+1. An `item/tool/call` arriving before the `turn/start` response was rejected because
+   the active turn had not yet been indexed.
+2. A completed turn with a suspended client-tool request left that request pending
+   until the two-hour timeout.
+
+The bridge now adopts a matching early turn ID, rejects conflicting startup IDs,
+expires pending calls on premature completion, and removes an adopted mapping if turn
+startup fails. Local error-level logs distinguish `invalid_params`, `unknown_turn`,
+`unknown_namespace`, `unregistered_tool`, `invalid_dispatch`, `incomplete_batch`,
+`cross_batch_result`, `unmatched_continuation`, `premature_completion`, and `timeout`.
+Call, thread, and turn identifiers remain shortened hashes; tool names, schemas,
+arguments, and results are not logged. The app-server JSON-RPC response remains the
+generic `-32603 Client tool failed`, so private diagnostic detail is not sent upstream.
+
+Focused coverage uses exact Glob and Grep schemas for direct and parallel dispatch,
+positive and negative ToolSearch gates, all listed rejection boundaries, both ordering
+cases, and generic external JSON-RPC behavior. The live proof used Claude Code's Agent
+tool; Codex multi-agent features remain disabled.

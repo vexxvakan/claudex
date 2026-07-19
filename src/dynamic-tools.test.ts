@@ -14,18 +14,22 @@ import {
 
 const tools: Anthropic.MessageCreateParams['tools'] = [
 	{
-		description: 'Read one file',
+		description: 'Find files',
 		input_schema: {
-			properties: { path: { type: 'string' } },
-			required: ['path'],
+			properties: { pattern: { type: 'string' } },
+			required: ['pattern'],
 			type: 'object',
 		},
-		name: 'read_file',
+		name: 'Glob',
 	},
 	{
-		description: 'List files',
-		input_schema: { properties: {}, type: 'object' },
-		name: 'list_files',
+		description: 'Search files',
+		input_schema: {
+			properties: { path: { type: 'string' }, pattern: { type: 'string' } },
+			required: ['pattern'],
+			type: 'object',
+		},
+		name: 'Grep',
 	},
 ]
 
@@ -34,8 +38,8 @@ test('registers client tools plus the structured parallel aggregate', () => {
 	expect(result.ok).toBe(true)
 	if (!result.ok) return
 	expect(result.value.map((tool) => tool.name)).toEqual([
-		'read_file',
-		'list_files',
+		'Glob',
+		'Grep',
 		'claude_tool',
 		PARALLEL_TOOL_NAME,
 	])
@@ -47,6 +51,33 @@ test('registers client tools plus the structured parallel aggregate', () => {
 			deferredToolsAvailable: false,
 		}),
 	).toContain('exactly once')
+	for (const [call, reason] of [
+		[
+			{
+				arguments: { pattern: 'src/*.ts' },
+				callId: 'call-namespace',
+				namespace: 'other',
+				threadId: 'thread-1',
+				tool: 'Glob',
+				turnId: 'turn-1',
+			},
+			'unknown_namespace',
+		],
+		[
+			{
+				arguments: { calls: [] },
+				callId: 'call-invalid',
+				threadId: 'thread-1',
+				tool: PARALLEL_TOOL_NAME,
+				turnId: 'turn-1',
+			},
+			'invalid_dispatch',
+		],
+	] as const) {
+		const rejected = new DynamicToolBridge().suspend(call, new Set(['Glob', 'Grep']))
+		expect(rejected.ok).toBe(false)
+		if (!rejected.ok) expect(rejected.error.reason).toBe(reason)
+	}
 })
 
 test('expands one app-server batch into parallel Claude tool uses and aggregates results', async () => {
@@ -55,8 +86,8 @@ test('expands one app-server batch into parallel Claude tool uses and aggregates
 		{
 			arguments: {
 				calls: [
-					{ arguments: { path: 'a.ts' }, name: 'read_file' },
-					{ arguments: {}, name: 'list_files' },
+					{ arguments: { pattern: 'src/*.ts' }, name: 'Glob' },
+					{ arguments: { path: 'src', pattern: 'Bun.serve' }, name: 'Grep' },
 				],
 			},
 			callId: 'call-1',
@@ -64,7 +95,7 @@ test('expands one app-server batch into parallel Claude tool uses and aggregates
 			tool: PARALLEL_TOOL_NAME,
 			turnId: 'turn-1',
 		},
-		new Set(['read_file', 'list_files']),
+		new Set(['Glob', 'Grep']),
 	)
 	expect(suspended.ok).toBe(true)
 	if (!suspended.ok) return
@@ -91,9 +122,9 @@ test('expands one app-server batch into parallel Claude tool uses and aggregates
 	expect(resumed).toEqual({ ok: true, value: true })
 	expect(await suspended.value.output).toEqual({
 		contentItems: [
-			{ text: '[1:read_file:success]', type: 'inputText' },
+			{ text: '[1:Glob:success]', type: 'inputText' },
 			{ text: 'alpha', type: 'inputText' },
-			{ text: '[2:list_files:success]', type: 'inputText' },
+			{ text: '[2:Grep:success]', type: 'inputText' },
 			{ text: 'beta', type: 'inputText' },
 		],
 		success: true,
@@ -116,6 +147,14 @@ test('routes a client-discovered tool through the stable dispatcher', async () =
 	expect(search.ok).toBe(true)
 	if (!search.ok) return
 	const searchId = search.value.toolUses[0]?.id ?? ''
+	expect(
+		bridge.discoveredTools([
+			{
+				content: [{ content: 'no reference', tool_use_id: searchId, type: 'tool_result' }],
+				role: 'user',
+			},
+		]),
+	).toEqual(new Set())
 	const messages: Anthropic.MessageCreateParams['messages'] = [
 		{
 			content: [
@@ -149,6 +188,18 @@ test('routes a client-discovered tool through the stable dispatcher', async () =
 	)
 	expect(dispatched.ok).toBe(true)
 	if (dispatched.ok) expect(dispatched.value.toolUses[0]?.name).toBe('WebSearch')
+	const undiscovered = bridge.suspend(
+		{
+			arguments: { arguments: { query: 'UTC date' }, name: 'WebSearch' },
+			callId: 'call-undiscovered',
+			threadId: 'thread-1',
+			tool: CLIENT_TOOL_NAME,
+			turnId: 'turn-1',
+		},
+		new Set(['ToolSearch']),
+	)
+	expect(undiscovered.ok).toBe(false)
+	if (!undiscovered.ok) expect(undiscovered.error.reason).toBe('unregistered_tool')
 })
 
 test('does not resume a parallel batch until every result arrives', () => {
@@ -157,8 +208,8 @@ test('does not resume a parallel batch until every result arrives', () => {
 		{
 			arguments: {
 				calls: [
-					{ arguments: {}, name: 'read_file' },
-					{ arguments: {}, name: 'list_files' },
+					{ arguments: { pattern: 'src/*.ts' }, name: 'Glob' },
+					{ arguments: { path: 'src', pattern: 'Bun.serve' }, name: 'Grep' },
 				],
 			},
 			callId: 'call-1',
@@ -166,7 +217,7 @@ test('does not resume a parallel batch until every result arrives', () => {
 			tool: PARALLEL_TOOL_NAME,
 			turnId: 'turn-1',
 		},
-		new Set(['read_file', 'list_files']),
+		new Set(['Glob', 'Grep']),
 	)
 	expect(suspended.ok).toBe(true)
 	if (!suspended.ok) return
@@ -183,20 +234,52 @@ test('does not resume a parallel batch until every result arrives', () => {
 		},
 	])
 	expect(resumed.ok).toBe(false)
-	if (!resumed.ok) expect(resumed.error.message).toBe('parallel tool response is incomplete')
+	if (!resumed.ok) expect(resumed.error.reason).toBe('incomplete_batch')
+	const other = bridge.suspend(
+		{
+			arguments: { pattern: 'src/*.ts' },
+			callId: 'call-2',
+			threadId: 'thread-2',
+			tool: 'Glob',
+			turnId: 'turn-2',
+		},
+		new Set(['Glob']),
+	)
+	expect(other.ok).toBe(true)
+	if (!other.ok) return
+	const crossed = bridge.resume([
+		{
+			content: [
+				{
+					content: 'first batch',
+					tool_use_id: suspended.value.toolUses[0]?.id ?? '',
+					type: 'tool_result',
+				},
+				{
+					content: 'second batch',
+					tool_use_id: other.value.toolUses[0]?.id ?? '',
+					type: 'tool_result',
+				},
+			],
+			role: 'user',
+		},
+	])
+	expect(crossed.ok).toBe(false)
+	if (!crossed.ok) expect(crossed.error.reason).toBe('cross_batch_result')
+	bridge.expire()
 })
 
 test('expires unresolved calls with a failed app-server result', async () => {
 	const bridge = new DynamicToolBridge()
 	const suspended = bridge.suspend(
 		{
-			arguments: {},
+			arguments: { path: 'src', pattern: 'Bun.serve' },
 			callId: 'call-1',
 			threadId: 'thread-1',
-			tool: 'read_file',
+			tool: 'Grep',
 			turnId: 'turn-1',
 		},
-		new Set(['read_file']),
+		new Set(['Grep']),
 	)
 	expect(suspended.ok).toBe(true)
 	if (!suspended.ok) return

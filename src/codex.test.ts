@@ -18,6 +18,7 @@ class FakeApp implements AppServerClient {
 	webSearchMode: AppServerClient['webSearchMode'] = 'live'
 	requestHandler: ((params: unknown) => unknown | Promise<unknown>) | undefined
 	readonly requests: { method: string; params: unknown }[] = []
+	turnStart: Promise<unknown> | undefined
 
 	close(): Promise<void> {
 		return Promise.resolve()
@@ -47,7 +48,7 @@ class FakeApp implements AppServerClient {
 			return Promise.resolve({ thread: { id: 'thread-1' } } as T)
 		}
 		if (method === 'turn/start') {
-			return Promise.resolve({ turn: { id: 'turn-1' } } as T)
+			return (this.turnStart ?? Promise.resolve({ turn: { id: 'turn-1' } })) as Promise<T>
 		}
 		return Promise.resolve({} as T)
 	}
@@ -61,8 +62,15 @@ const baseRequest: Anthropic.MessageCreateParams = {
 	stream: true,
 	tools: [
 		{
-			input_schema: { properties: { path: { type: 'string' } }, type: 'object' },
-			name: 'read_file',
+			input_schema: { properties: { pattern: { type: 'string' } }, type: 'object' },
+			name: 'Glob',
+		},
+		{
+			input_schema: {
+				properties: { path: { type: 'string' }, pattern: { type: 'string' } },
+				type: 'object',
+			},
+			name: 'Grep',
 		},
 	],
 }
@@ -81,9 +89,12 @@ test('starts one persistent app-server thread with client and parallel tools', a
 	const result = await bridge.createMessage(baseRequest)
 	expect(result.ok).toBe(true)
 	const start = app.requests.find((request) => request.method === 'thread/start')
+	const startJson = JSON.stringify(start?.params)
 	expect(start).toBeDefined()
-	expect(JSON.stringify(start?.params)).toContain('"name":"claude_parallel"')
-	expect(JSON.stringify(start?.params)).toContain('"code_mode":{"enabled":true}')
+	for (const name of ['Glob', 'Grep', 'claude_parallel']) {
+		expect(startJson).toContain(`"name":"${name}"`)
+	}
+	expect(startJson).toContain('"code_mode":{"enabled":true}')
 	expect(start?.params).toEqual(
 		expect.objectContaining({
 			config: expect.objectContaining({
@@ -101,8 +112,8 @@ test('starts one persistent app-server thread with client and parallel tools', a
 			}),
 		}),
 	)
-	expect(JSON.stringify(start?.params)).toContain('Codex hosted web search is enabled')
-	expect(JSON.stringify(start?.params)).not.toContain('"web_search"')
+	expect(startJson).toContain('Codex hosted web search is enabled')
+	expect(startJson).not.toContain('"web_search"')
 	expect(app.requests.map((request) => request.method)).toEqual(['thread/start', 'turn/start'])
 	expect(app.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
 		expect.objectContaining({
@@ -341,10 +352,15 @@ test('routes disabled Codex web search through Claude Code discovery instruction
 
 test('keeps a 1M model identity while resuming parallel tool results', async () => {
 	const app = new FakeApp()
+	let startTurn!: (value: unknown) => void
+	app.turnStart = new Promise((resolve) => {
+		startTurn = resolve
+	})
 	const bridge = new CodexBridge(app)
 	const longContextRequest = { ...baseRequest, model: 'gpt-5.6-luna-1m[1m]' }
-	const first = await bridge.createMessage(longContextRequest)
-	expect(first.ok).toBe(true)
+	const creating = bridge.createMessage(longContextRequest)
+	await Bun.sleep(0)
+	expect(app.requests.some((request) => request.method === 'turn/start')).toBe(true)
 	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
 		expect.objectContaining({
 			config: expect.objectContaining({
@@ -354,11 +370,15 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 			model: 'gpt-5.6-luna',
 		}),
 	)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'old-turn', status: 'completed' },
+	})
 	const pending = app.requestHandler?.({
 		arguments: {
 			calls: [
-				{ arguments: { path: 'a.ts' }, name: 'read_file' },
-				{ arguments: { path: 'b.ts' }, name: 'read_file' },
+				{ arguments: { pattern: 'src/*.ts' }, name: 'Glob' },
+				{ arguments: { path: 'src', pattern: 'Bun.serve' }, name: 'Grep' },
 			],
 		},
 		callId: 'call-1',
@@ -367,6 +387,14 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 		tool: 'claude_parallel',
 		turnId: 'turn-1',
 	})
+	const state = Promise.resolve(pending).then(
+		() => 'resolved',
+		() => 'rejected',
+	)
+	expect(await Promise.race([state, Bun.sleep(5).then(() => 'pending')])).toBe('pending')
+	startTurn({ turn: { id: 'turn-1' } })
+	const first = await creating
+	expect(first.ok).toBe(true)
 	if (!first.ok) return
 	const firstEvents = await events(first.value)
 	const toolUses = firstEvents
@@ -380,8 +408,8 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 			{
 				content: toolUses.map((event, index) => ({
 					id: event.content_block?.id ?? '',
-					input: { path: index === 0 ? 'a.ts' : 'b.ts' },
-					name: 'read_file',
+					input: index === 0 ? { pattern: 'src/*.ts' } : { path: 'src', pattern: 'Bun.serve' },
+					name: index === 0 ? 'Glob' : 'Grep',
 					type: 'tool_use' as const,
 				})),
 				role: 'assistant',
@@ -399,9 +427,9 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 	expect(second.ok).toBe(true)
 	expect(await pending).toEqual({
 		contentItems: [
-			{ text: '[1:read_file:success]', type: 'inputText' },
+			{ text: '[1:Glob:success]', type: 'inputText' },
 			{ text: 'result-0', type: 'inputText' },
-			{ text: '[2:read_file:success]', type: 'inputText' },
+			{ text: '[2:Grep:success]', type: 'inputText' },
 			{ text: 'result-1', type: 'inputText' },
 		],
 		success: true,
@@ -418,6 +446,119 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 			}),
 		)
 	}
+})
+
+test('logs a redacted reason when app-server rejects a client tool call', async () => {
+	const app = new FakeApp()
+	const logs: Parameters<RuntimeLogger>[] = []
+	const bridge = new CodexBridge(app, { logger: (...entry) => logs.push(entry) })
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	await Promise.all(
+		[
+			{},
+			{
+				arguments: {},
+				callId: 'unknown-call',
+				threadId: 'unknown-thread',
+				tool: 'Glob',
+				turnId: 'unknown-turn',
+			},
+			{
+				arguments: {},
+				callId: 'private-call',
+				threadId: 'thread-1',
+				tool: 'missing',
+				turnId: 'turn-1',
+			},
+		].map((params) => expect(Promise.resolve(app.requestHandler?.(params))).rejects.toThrow()),
+	)
+	const rejected = logs.filter(([event]) => event === 'codex.tool.reject')
+	expect(rejected.map(([, fields]) => fields.reason)).toEqual([
+		'invalid_params',
+		'unknown_turn',
+		'unregistered_tool',
+	])
+	expect(rejected.every(([, fields, level]) => level === 'error' && !('tool' in fields))).toBe(true)
+	expect(rejected.at(-1)?.[1]).toEqual({
+		call_id: expect.any(String),
+		reason: 'unregistered_tool',
+		thread_id: expect.any(String),
+		turn_id: expect.any(String),
+	})
+	expect(JSON.stringify(rejected.at(-1)?.[1])).not.toMatch(/private-call|thread-1|turn-1/)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (result.ok) await events(result.value)
+})
+
+test('fails a pending tool call when its Codex turn completes early', async () => {
+	const app = new FakeApp()
+	const logs: Parameters<RuntimeLogger>[] = []
+	const bridge = new CodexBridge(app, {
+		logger: (...entry) => logs.push(entry),
+		toolTimeoutMs: 100,
+	})
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	const pending = Promise.resolve(
+		app.requestHandler?.({
+			arguments: { pattern: 'src/*.ts' },
+			callId: 'call-1',
+			threadId: 'thread-1',
+			tool: 'Glob',
+			turnId: 'turn-1',
+		}),
+	)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	expect(await Promise.race([pending, Bun.sleep(10).then(() => undefined)])).toEqual({
+		contentItems: [{ text: 'Claude client tool results timed out.', type: 'inputText' }],
+		success: false,
+	})
+	expect(logs.find(([event]) => event === 'codex.tool.reject')?.[1]).toEqual(
+		expect.objectContaining({ reason: 'premature_completion' }),
+	)
+	expect(logs.some(([event]) => event === 'codex.turn.complete')).toBe(false)
+	if (result.ok) await events(result.value)
+})
+
+test('reports a client tool timeout as an error', async () => {
+	const app = new FakeApp()
+	const logs: Parameters<RuntimeLogger>[] = []
+	const bridge = new CodexBridge(app, {
+		logger: (...entry) => logs.push(entry),
+		toolTimeoutMs: 1,
+	})
+	const result = await bridge.createMessage(baseRequest)
+	const pending = Promise.resolve(
+		app.requestHandler?.({
+			arguments: { pattern: 'src/*.ts' },
+			callId: 'call-1',
+			threadId: 'thread-1',
+			tool: 'Glob',
+			turnId: 'turn-1',
+		}),
+	)
+	expect(await pending).toEqual(
+		expect.objectContaining({
+			success: false,
+		}),
+	)
+	expect(logs.find(([event]) => event === 'codex.tool.timeout')).toEqual([
+		'codex.tool.timeout',
+		expect.objectContaining({ reason: 'timeout' }),
+		'error',
+	])
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'failed' },
+	})
+	if (result.ok) await events(result.value)
 })
 
 test('returns a non-streaming Anthropic message when streaming is disabled', async () => {
@@ -580,7 +721,8 @@ test('continues recovered history when supplied results match the prior tool tur
 
 test('rejects an unpaired historical tool result', async () => {
 	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const logs: Parameters<RuntimeLogger>[] = []
+	const bridge = new CodexBridge(app, { logger: (...entry) => logs.push(entry) })
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -599,7 +741,11 @@ test('rejects an unpaired historical tool result', async () => {
 	expect(result.ok).toBe(false)
 	if (!result.ok) {
 		expect(result.error.message).toBe('tool_result does not match an active Codex tool call')
+		expect(result.error.reason).toBe('unmatched_continuation')
 	}
+	expect(logs.find(([event]) => event === 'codex.tool.reject')?.[1]).toEqual(
+		expect.objectContaining({ reason: 'unmatched_continuation' }),
+	)
 })
 
 test('rejects a stale result paired with a non-adjacent tool call', async () => {

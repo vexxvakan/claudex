@@ -345,7 +345,12 @@ function userInput(message: Anthropic.MessageParam): Result<readonly unknown[]> 
 						: `data:${block.source.media_type};base64,${block.source.data}`,
 			})
 		} else if (block.type === 'tool_result') {
-			return fail('tool_result does not match an active Codex tool call', 409)
+			return fail(
+				'tool_result does not match an active Codex tool call',
+				409,
+				undefined,
+				'unmatched_continuation',
+			)
 		}
 	}
 	return input.length === 0 ? fail('the latest message contains no Codex input', 400) : ok(input)
@@ -589,8 +594,12 @@ export class CodexBridge {
 				...[...discovered].filter((name) => defined.has(name)),
 			])
 			active.segment = this.#segment(active.model, active)
+			const toolCallCount = active.bridge.pendingToolCount
 			const resumed = active.bridge.resume(request.messages)
-			if (!resumed.ok) return resumed
+			if (!resumed.ok) {
+				this.#logToolReject(active, undefined, resumed.error.reason ?? 'unmatched_continuation')
+				return resumed
+			}
 			active.record.messageHashes.splice(
 				0,
 				active.record.messageHashes.length,
@@ -600,7 +609,8 @@ export class CodexBridge {
 			this.#persist(active.record)
 			this.#options.logger?.('codex.tool.resume', {
 				thread_id: this.#registry.hash(record.threadId).slice(0, 12),
-				tool_call_count: active.bridge.pendingCount,
+				tool_call_count: toolCallCount,
+				turn_id: this.#registry.hash(active.turnId).slice(0, 12),
 			})
 			return this.#response(active.segment, request.stream === true)
 		}
@@ -642,7 +652,12 @@ export class CodexBridge {
 		}
 		const model = translated.value.model
 		const turn = turnInput(request.messages)
-		if (!turn.ok) return turn
+		if (!turn.ok) {
+			if (turn.error.reason !== undefined) {
+				this.#logToolReject(undefined, undefined, turn.error.reason)
+			}
+			return turn
+		}
 		const incomingHashes = request.messages.map((message) =>
 			this.#registry.hash(lineageMessage(message)),
 		)
@@ -775,12 +790,16 @@ export class CodexBridge {
 				threadId: current.threadId,
 			})
 			const id = turnId(started)
-			if (id === undefined) throw new Error('invalid turn')
+			if (id === undefined || (active.turnId.length > 0 && active.turnId !== id)) {
+				throw new Error('invalid turn')
+			}
 			active.turnId = id
 			this.#turns.set(`${current.threadId}:${id}`, active)
 			return this.#response(active.segment, request.stream === true)
 		} catch (error) {
 			current.active = undefined
+			active.bridge.expire()
+			if (active.turnId.length > 0) this.#turns.delete(`${current.threadId}:${active.turnId}`)
 			current.messageHashes.splice(0, current.messageHashes.length, ...active.previousMessageHashes)
 			active.segment.error('Unable to start Codex turn')
 			void this.#unsubscribe(current)
@@ -823,16 +842,30 @@ export class CodexBridge {
 		this.#options.logger?.('codex.turn.error', { message, thread_id: threadHash }, 'error')
 	}
 
-	#active(params: unknown): ActiveTurn | undefined {
+	#active(params: unknown, adopt = false): ActiveTurn | undefined {
 		const ids = eventIds(params)
-		return ids === undefined ? undefined : this.#turns.get(`${ids.threadId}:${ids.turnId}`)
+		if (ids === undefined) return undefined
+		const key = `${ids.threadId}:${ids.turnId}`
+		const mapped = this.#turns.get(key)
+		if (mapped !== undefined) return mapped
+		if (!adopt) return undefined
+		const active = this.#threads.find((record) => record.threadId === ids.threadId)?.active
+		if (active === undefined || active.turnId.length > 0) return undefined
+		active.turnId = ids.turnId
+		this.#turns.set(key, active)
+		return active
 	}
 
 	#complete(params: unknown): void {
 		const active = this.#active(params)
 		if (active === undefined) return
+		const premature = active.bridge.pendingCount > 0
+		if (premature) {
+			active.bridge.expire()
+			this.#logToolReject(active, params, 'premature_completion')
+		}
 		const turn = isRecord(params) && isRecord(params.turn) ? params.turn : undefined
-		if (turn !== undefined && turn.status === 'completed') {
+		if (!premature && turn !== undefined && turn.status === 'completed') {
 			active.segment?.finish('end_turn')
 			if (active.segment !== undefined) {
 				active.record.messageHashes.push(
@@ -864,7 +897,7 @@ export class CodexBridge {
 				active.record.messageHashes.length,
 				...active.previousMessageHashes,
 			)
-			this.#fail(active, turnError(turn))
+			if (!premature) this.#fail(active, turnError(turn))
 		}
 		active.record.active = undefined
 		active.record.lastUsedAt = Date.now()
@@ -881,22 +914,26 @@ export class CodexBridge {
 			typeof params.callId !== 'string' ||
 			typeof params.tool !== 'string'
 		) {
-			throw new Error('Invalid dynamic tool call')
+			this.#rejectTool(undefined, params, 'invalid_params')
 		}
-		const active = this.#turns.get(`${params.threadId}:${params.turnId}`)
+		const active = this.#active(params, true)
 		if (active === undefined || active.segment === undefined) {
-			throw new Error('Unknown dynamic tool turn')
+			this.#rejectTool(active, params, 'unknown_turn')
 		}
 		const suspended = active.bridge.suspend(params as unknown as DynamicToolCall, active.registered)
-		if (!suspended.ok) throw suspended.error
+		if (!suspended.ok) {
+			this.#rejectTool(active, params, suspended.error.reason ?? 'invalid_dispatch')
+		}
 		active.segment.tools(suspended.value.toolUses)
 		active.record.messageHashes.push(
 			this.#registry.hash(lineageMessage(active.segment.assistantValue())),
 		)
 		this.#options.logger?.('codex.tool.suspend', {
+			call_id: this.#registry.hash(params.callId).slice(0, 12),
 			parallel: suspended.value.toolUses.length > 1,
 			thread_id: this.#registry.hash(active.record.threadId).slice(0, 12),
 			tool_call_count: suspended.value.toolUses.length,
+			turn_id: this.#registry.hash(active.turnId).slice(0, 12),
 		})
 		const timeout = setTimeout(
 			() => {
@@ -910,14 +947,39 @@ export class CodexBridge {
 				this.#options.logger?.(
 					'codex.tool.timeout',
 					{
+						call_id: this.#registry.hash(params.callId).slice(0, 12),
+						reason: 'timeout',
 						thread_id: this.#registry.hash(active.record.threadId).slice(0, 12),
+						turn_id: this.#registry.hash(active.turnId).slice(0, 12),
 					},
-					'warning',
+					'error',
 				)
 			},
 			this.#options.toolTimeoutMs ?? 2 * 60 * 60 * 1_000,
 		)
 		return suspended.value.output.finally(() => clearTimeout(timeout))
+	}
+
+	#logToolReject(active: ActiveTurn | undefined, params: unknown, reason: string): void {
+		const callId = isRecord(params) && typeof params.callId === 'string' ? params.callId : undefined
+		const ids = eventIds(params)
+		const thread = active?.record.threadId ?? ids?.threadId
+		const turn = active?.turnId || ids?.turnId
+		this.#options.logger?.(
+			'codex.tool.reject',
+			{
+				call_id: callId === undefined ? 'unknown' : this.#registry.hash(callId).slice(0, 12),
+				reason,
+				thread_id: thread === undefined ? 'unknown' : this.#registry.hash(thread).slice(0, 12),
+				turn_id: turn === undefined ? 'unknown' : this.#registry.hash(turn).slice(0, 12),
+			},
+			'error',
+		)
+	}
+
+	#rejectTool(active: ActiveTurn | undefined, params: unknown, reason: string): never {
+		this.#logToolReject(active, params, reason)
+		throw new Error(reason)
 	}
 
 	#persist(record: ThreadRecord): void {

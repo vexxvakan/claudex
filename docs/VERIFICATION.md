@@ -628,3 +628,22 @@ earlier history before retrying.` Claudex discarded that protocol field, emitted
 - The temporary Claude Code session and server process group were stopped, and port
   `18799` closed. Formatting, typecheck, lint, 75 tests with 267 assertions, compiled
   build, and `git diff --check` passed.
+
+### 2026-07-19 Claude client tool lifecycle
+
+- The failed workflow records contained no Glob or Grep tool-use event, so their
+  unavailable-tool symptoms occurred before a request reached Claudex. A controlled
+  Claude Code `2.1.215` Agent run against an isolated current-tree server declared
+  `Agent`, `Glob`, `Grep`, and `Read`.
+- The Claude-owned subagent issued Glob and Grep before either result, received both
+  results, then completed Read. Claudex logged one parallel suspend and resume under the
+  same shortened thread and turn identifiers with `tool_call_count: 2`; the parent
+  returned exact text `CLAUDEX_GLOB_GREP_AGENT_OK`.
+- No tool rejection or request error occurred in the live run. The isolated server and
+  trace proxy were stopped, ports `18790` and `18791` closed, and the user's existing
+  server on `127.0.0.1:8787` was not restarted or interrupted.
+- Focused tests cover exact Glob/Grep direct and parallel dispatch, both ToolSearch
+  gates, redacted rejection reasons, generic external JSON-RPC errors, an early
+  tool-call race, premature completion, unmatched continuation, and timeout severity.
+- Formatting, typecheck, lint, 78 tests with 298 assertions, compiled build, and
+  `git diff --check` passed.

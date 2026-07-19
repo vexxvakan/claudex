@@ -231,6 +231,10 @@ export function hasDeferredTools(specs: readonly DynamicToolSpec[]): boolean {
 	return specs.some((spec) => spec.type === 'namespace' && spec.tools.length > 0)
 }
 
+function reject(reason: string, message: string, status = 502): Result<never> {
+	return fail(message, status, undefined, reason)
+}
+
 function parseChildren(
 	call: DynamicToolCall,
 	registered: ReadonlySet<string>,
@@ -240,16 +244,18 @@ function parseChildren(
 		call.namespace !== null &&
 		call.namespace !== CLIENT_TOOL_NAMESPACE
 	) {
-		return fail('Codex requested an unknown client tool namespace', 502)
+		return reject('unknown_namespace', 'Codex requested an unknown client tool namespace')
 	}
 	if (call.tool === CLIENT_TOOL_NAME) {
 		if (
 			!isRecord(call.arguments) ||
 			typeof call.arguments.name !== 'string' ||
-			!isRecord(call.arguments.arguments) ||
-			!registered.has(call.arguments.name)
+			!isRecord(call.arguments.arguments)
 		) {
-			return fail('Codex returned an invalid discovered client tool call', 502)
+			return reject('invalid_dispatch', 'Codex returned an invalid discovered client tool call')
+		}
+		if (!registered.has(call.arguments.name)) {
+			return reject('unregistered_tool', 'Codex requested an unknown client tool')
 		}
 		return ok([
 			{
@@ -260,14 +266,19 @@ function parseChildren(
 		])
 	}
 	if (call.tool !== PARALLEL_TOOL_NAME) {
-		if (!registered.has(call.tool)) return fail('Codex requested an unknown client tool', 502)
+		if (!registered.has(call.tool)) {
+			return reject('unregistered_tool', 'Codex requested an unknown client tool')
+		}
 		return ok([{ input: call.arguments, name: call.tool, type: 'tool_use' }])
 	}
 	if (!isRecord(call.arguments) || !Array.isArray(call.arguments.calls)) {
-		return fail('Codex returned an invalid parallel tool batch', 502)
+		return reject('invalid_dispatch', 'Codex returned an invalid parallel tool batch')
 	}
 	if (call.arguments.calls.length < 2) {
-		return fail('Codex returned a parallel tool batch with fewer than two calls', 502)
+		return reject(
+			'invalid_dispatch',
+			'Codex returned a parallel tool batch with fewer than two calls',
+		)
 	}
 	const children: Omit<ClaudeToolUse, 'id'>[] = []
 	for (const child of call.arguments.calls) {
@@ -276,10 +287,12 @@ function parseChildren(
 			typeof child.name !== 'string' ||
 			child.name === PARALLEL_TOOL_NAME ||
 			child.name === CLIENT_TOOL_NAME ||
-			!registered.has(child.name) ||
 			!isRecord(child.arguments)
 		) {
-			return fail('Codex returned an invalid parallel tool child', 502)
+			return reject('invalid_dispatch', 'Codex returned an invalid parallel tool child')
+		}
+		if (!registered.has(child.name)) {
+			return reject('unregistered_tool', 'Codex requested an unknown client tool')
 		}
 		children.push({ input: child.arguments, name: child.name, type: 'tool_use' })
 	}
@@ -330,6 +343,10 @@ export class DynamicToolBridge {
 
 	get pendingCount(): number {
 		return new Set(this.#pending.values()).size
+	}
+
+	get pendingToolCount(): number {
+		return this.#pending.size
 	}
 
 	hasResult(messages: Anthropic.MessageCreateParams['messages']): boolean {
@@ -396,10 +413,12 @@ export class DynamicToolBridge {
 			if (batch !== undefined) batches.add(batch)
 		}
 		if (batches.size === 0) return ok(false)
-		if (batches.size !== 1) return fail('tool results span multiple active Codex turns', 400)
+		if (batches.size !== 1) {
+			return reject('cross_batch_result', 'tool results span multiple active Codex turns', 400)
+		}
 		const batch = [...batches][0] as PendingBatch
 		if (!batch.calls.every((call) => available.has(call.id))) {
-			return fail('parallel tool response is incomplete', 400)
+			return reject('incomplete_batch', 'parallel tool response is incomplete', 400)
 		}
 		const contentItems: DynamicToolOutput['contentItems'][number][] = []
 		let success = true

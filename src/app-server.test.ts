@@ -187,7 +187,7 @@ test('initializes experimental app-server and handles a suspended server request
 		},
 	})
 	let resume!: (value: unknown) => void
-	started.value.onRequest(
+	const stop = started.value.onRequest(
 		'item/tool/call',
 		() =>
 			new Promise((resolve) => {
@@ -203,6 +203,16 @@ test('initializes experimental app-server and handles a suspended server request
 	expect(process.writes.at(-1)).toEqual({
 		id: 60,
 		result: { contentItems: [{ text: 'done', type: 'inputText' }], success: true },
+	})
+	stop()
+	started.value.onRequest('item/tool/call', () => {
+		throw new Error('unregistered_tool')
+	})
+	await process.request(61, 'item/tool/call', { tool: 'private' })
+	await Bun.sleep(0)
+	expect(process.writes.at(-1)).toEqual({
+		error: { code: -32603, message: 'Client tool failed' },
+		id: 61,
 	})
 	await started.value.close()
 })
