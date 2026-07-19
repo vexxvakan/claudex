@@ -527,7 +527,7 @@ test('accepts Claude Code system-role instructions after the user turn', async (
 	expect(JSON.stringify(start?.params)).toContain('Use the requested response format')
 })
 
-test('continues a forked transcript ending in a completed historical tool result', async () => {
+test('continues recovered history when supplied results match the prior tool turn', async () => {
 	const app = new FakeApp()
 	const bridge = new CodexBridge(app)
 	const result = await bridge.createMessage({
@@ -536,22 +536,15 @@ test('continues a forked transcript ending in a completed historical tool result
 			{ content: 'Inspect the repository.', role: 'user' },
 			{
 				content: [
-					{
-						id: 'toolu_historical',
-						input: { file_path: '/tmp/example' },
-						name: 'Read',
-						type: 'tool_use',
-					},
+					{ id: 'toolu_historical', input: {}, name: 'Read', type: 'tool_use' },
+					{ id: 'toolu_pending', input: {}, name: 'Grep', type: 'tool_use' },
 				],
 				role: 'assistant',
 			},
 			{
 				content: [
-					{
-						content: 'historical result',
-						tool_use_id: 'toolu_historical',
-						type: 'tool_result',
-					},
+					{ content: 'historical result', tool_use_id: 'toolu_historical', type: 'tool_result' },
+					{ text: 'Continue with the available result.', type: 'text' },
 				],
 				role: 'user',
 			},

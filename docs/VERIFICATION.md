@@ -611,3 +611,21 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
 - The temporary Claude probes and compiled server/app-server process group were
   stopped, and port `18797` closed. Frozen install, formatting, typecheck, lint, 75
   tests with 266 assertions, compiled build, and `git diff --check` passed.
+
+### 2026-07-19 Recovered tool-result history
+
+- Claude Code's persisted transcript recorded `ConnectionRefused` before the gateway
+  restart and no later retry response, consistent with the interactive client appearing
+  stuck. Structural inspection found no prompt or tool-output contents in the gateway
+  diagnostic.
+- The historical-result matcher required both a result-only user message and equal
+  result/tool-call counts. Recovery only needs every supplied result to belong to the
+  immediately preceding assistant turn; orphaned and non-adjacent results remain
+  rejected.
+- An isolated current-tree server on port `18798` accepted the previously rejected
+  shape: two prior tool calls followed by one matching result and client text. It
+  injected five history items and completed with HTTP `200`.
+- Claude Code `2.1.215` then used the same isolated server in bare mode and returned
+  exact text `CLAUDEX_TOOL_RECOVERY_OK`. The server process group was stopped and port
+  `18798` closed. Formatting, typecheck, lint, 75 tests with 266 assertions, compiled
+  build, and `git diff --check` passed.

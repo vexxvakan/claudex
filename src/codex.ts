@@ -356,13 +356,13 @@ function isHistoricalToolResultTurn(
 	const resultIds = message.content
 		.filter((block) => block.type === 'tool_result')
 		.map((block) => block.tool_use_id)
-	if (resultIds.length === 0 || resultIds.length !== message.content.length) return false
+	if (resultIds.length === 0) return false
 	const prior = messages[userIndex - 1]
 	if (prior?.role !== 'assistant' || !Array.isArray(prior.content)) return false
 	const toolUseIds = new Set(
 		prior.content.filter((block) => block.type === 'tool_use').map((block) => block.id),
 	)
-	return toolUseIds.size === resultIds.length && resultIds.every((id) => toolUseIds.has(id))
+	return resultIds.every((id) => toolUseIds.has(id))
 }
 
 function turnInput(
