@@ -1,11 +1,11 @@
 import { startAppServer } from './app-server.ts'
 import { createClaudeClient } from './claude.ts'
 import { CodexBridge } from './codex.ts'
-import { loadClientConfig } from './config.ts'
 import { openLineageRegistry } from './lineage.ts'
-import { configureLogging, writeLog } from './log.ts'
+import { loadClientConfig } from './runtime/config.ts'
+import { configureLogging, writeLog } from './runtime/log.ts'
 import { createServer } from './server.ts'
-import { nonEmpty } from './value.ts'
+import { nonEmpty } from './shared/value.ts'
 
 const configuredReasoning = Bun.env.CLAUDEX_REASONING_EFFORT
 configureLogging()

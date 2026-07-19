@@ -10,12 +10,12 @@ import {
 	hasDeferredTools,
 	toolInstructions,
 } from './dynamic-tools.ts'
-import type { RuntimeLogger } from './log.ts'
 import { LineageRegistry } from './lineage.ts'
 import { gatewayModel, withoutContextSuffix } from './model-catalog.ts'
-import { type Result, fail, ok } from './result.ts'
+import type { RuntimeLogger } from './runtime/log.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord } from './shared/value.ts'
 import { encodeDiscardedReasoning, translateRequest, type TranslationOptions } from './translate.ts'
-import { isRecord } from './value.ts'
 import { UsageAccumulator, type UsageSnapshot, type UsageTokens } from './usage.ts'
 
 interface ThreadTokenUsage {

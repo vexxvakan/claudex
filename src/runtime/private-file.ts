@@ -1,7 +1,7 @@
 import { chmod, mkdir, rename, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-import { type Result, fail, ok } from './result.ts'
+import { type Result, fail, ok } from '../shared/result.ts'
 
 interface PrivateJsonOptions {
 	readonly createDirectory?: boolean
@@ -10,11 +10,11 @@ interface PrivateJsonOptions {
 	readonly pretty?: boolean
 }
 
-export async function writePrivateJson(
+export const writePrivateJson = async (
 	path: string,
 	value: unknown,
 	options: PrivateJsonOptions,
-): Promise<Result<void>> {
+): Promise<Result<void>> => {
 	const directory = dirname(path)
 	const temporary = `${path}.${process.pid}.tmp`
 	try {

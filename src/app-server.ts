@@ -2,9 +2,9 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
-import type { RuntimeLogLevel } from './log.ts'
-import { type Result, fail, ok } from './result.ts'
-import { isRecord } from './value.ts'
+import type { RuntimeLogLevel } from './runtime/log.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord } from './shared/value.ts'
 
 type JsonRpcId = number | string
 type NotificationHandler = (params: unknown) => void

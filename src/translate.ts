@@ -2,7 +2,7 @@ import type Anthropic from '@anthropic-ai/sdk'
 import type OpenAI from 'openai'
 
 import { resolveModel } from './model-catalog.ts'
-import { type Result, fail, ok } from './result.ts'
+import { type Result, fail, ok } from './shared/result.ts'
 
 const SIGNATURE_PREFIX = 'claudex:v1:'
 const DISCARDED_SIGNATURE = 'claudex:discarded:v1'

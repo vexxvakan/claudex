@@ -5,7 +5,7 @@ import type { AppServerClient } from './app-server.ts'
 import { CodexBridge } from './codex.ts'
 import { dynamicToolSpecs } from './dynamic-tools.ts'
 import { LineageRegistry } from './lineage.ts'
-import type { RuntimeLogger } from './log.ts'
+import type { RuntimeLogger } from './runtime/log.ts'
 import { translateRequest } from './translate.ts'
 
 class FakeApp implements AppServerClient {

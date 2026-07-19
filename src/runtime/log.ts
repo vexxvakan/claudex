@@ -35,16 +35,16 @@ const levelStyles = {
 let isConfigured = false
 let logging: Required<RuntimeLoggingOptions> = { colors: true, format: 'pretty' }
 
-function paint(text: string, prefix: string, colors: boolean): string {
+const paint = (text: string, prefix: string, colors: boolean): string => {
 	return colors ? `${prefix}${text}\u001b[0m` : text
 }
 
-function logMessage(event: string): string {
+const logMessage = (event: string): string => {
 	const [, ...parts] = event.split('.')
 	return parts.length === 0 ? event : parts.join('.')
 }
 
-function fieldLines(fields: RuntimeLogFields, colors: boolean): readonly string[] {
+const fieldLines = (fields: RuntimeLogFields, colors: boolean): readonly string[] => {
 	const entries = Object.entries(fields)
 	return entries.map(([field, value], index) => {
 		const branch = index === entries.length - 1 ? '└─' : '├─'
@@ -60,11 +60,11 @@ function fieldLines(fields: RuntimeLogFields, colors: boolean): readonly string[
 	})
 }
 
-export function formatLog(
+export const formatLog = (
 	event: string,
 	fields: RuntimeLogFields,
 	options: FormatLogOptions = {},
-): string {
+): string => {
 	const timestamp = options.timestamp ?? new Date().toISOString()
 	if (options.format === 'json') return JSON.stringify({ event, timestamp, ...fields })
 	const colors = options.colors ?? true
@@ -85,7 +85,7 @@ export function formatLog(
 	return [header, ...fieldLines(fields, colors)].join('\n')
 }
 
-export function configureLogging(options: RuntimeLoggingOptions = {}): void {
+export const configureLogging = (options: RuntimeLoggingOptions = {}): void => {
 	if (isConfigured) return
 	logging = {
 		colors: options.colors ?? Bun.env.NO_COLOR === undefined,

@@ -2,11 +2,11 @@ import { parseAnthropicRequest, parseTokenCountRequest } from './anthropic.ts'
 import { isWebSearchEnabled } from './app-server.ts'
 import type { ClaudeClient } from './claude.ts'
 import type { CodexBridge } from './codex.ts'
-import { type RuntimeLogger, writeLog } from './log.ts'
 import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
-import { type Result, fail, ok } from './result.ts'
+import { type RuntimeLogger, writeLog } from './runtime/log.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord, nonEmpty } from './shared/value.ts'
 import { roughInputTokenEstimate } from './token-count.ts'
-import { isRecord, nonEmpty } from './value.ts'
 
 export interface ServerOptions {
 	readonly claudeClient: ClaudeClient

@@ -1,8 +1,8 @@
 import { realpath } from 'node:fs/promises'
 
+import { type Result, fail, ok } from '../shared/result.ts'
+import { isRecord, nonEmpty } from '../shared/value.ts'
 import { writePrivateJson } from './private-file.ts'
-import { type Result, fail, ok } from './result.ts'
-import { isRecord, nonEmpty } from './value.ts'
 
 const CLAUDE_CALLBACK = 'https://platform.claude.com/oauth/code/callback'
 const CLAUDE_TOKEN_ENDPOINT = 'https://platform.claude.com/v1/oauth/token'
@@ -24,7 +24,7 @@ export interface LoadedClientConfig {
 	readonly warnings: readonly string[]
 }
 
-export function parseConfig(value: unknown): Result<ClientConfig> {
+export const parseConfig = (value: unknown): Result<ClientConfig> => {
 	if (
 		!isRecord(value) ||
 		typeof value.claudeClientId !== 'string' ||
@@ -35,11 +35,11 @@ export function parseConfig(value: unknown): Result<ClientConfig> {
 	return ok({ claudeClientId: value.claudeClientId })
 }
 
-function defaultConfigPath(): string {
+const defaultConfigPath = (): string => {
 	return `${nonEmpty(Bun.env.HOME) ?? '/root'}/.claudex/config.json`
 }
 
-function readSavedConfig(path: string): Promise<ClientConfig | undefined> {
+const readSavedConfig = (path: string): Promise<ClientConfig | undefined> => {
 	return Bun.file(path)
 		.json()
 		.then((value: unknown) => {
@@ -49,7 +49,7 @@ function readSavedConfig(path: string): Promise<ClientConfig | undefined> {
 		.catch(() => undefined)
 }
 
-function executablePath(configured?: string): Promise<Result<string>> {
+const executablePath = (configured?: string): Promise<Result<string>> => {
 	const path = configured ?? Bun.which('claude')
 	if (path === null || path === undefined) {
 		return Promise.resolve(fail('claude executable was not found on PATH', 500))
@@ -59,7 +59,7 @@ function executablePath(configured?: string): Promise<Result<string>> {
 		.catch((error: unknown) => fail('Unable to resolve claude executable', 500, error))
 }
 
-function findBytes(haystack: Uint8Array, needle: Uint8Array): readonly number[] {
+const findBytes = (haystack: Uint8Array, needle: Uint8Array): readonly number[] => {
 	const buffer = Buffer.from(haystack.buffer, haystack.byteOffset, haystack.byteLength)
 	const offsets: number[] = []
 	let offset = buffer.indexOf(needle)
@@ -70,7 +70,7 @@ function findBytes(haystack: Uint8Array, needle: Uint8Array): readonly number[] 
 	return offsets
 }
 
-function endpointOffsets(path: string, endpoint: string): Promise<Result<readonly number[]>> {
+const endpointOffsets = (path: string, endpoint: string): Promise<Result<readonly number[]>> => {
 	const reader = Bun.file(path).stream().getReader()
 	const needle = new TextEncoder().encode(endpoint)
 	const offsets = new Set<number>()
@@ -96,7 +96,7 @@ function endpointOffsets(path: string, endpoint: string): Promise<Result<readonl
 	return readNext().finally(() => reader.releaseLock())
 }
 
-function windowsAround(path: string, endpoint: string): Promise<Result<readonly string[]>> {
+const windowsAround = (path: string, endpoint: string): Promise<Result<readonly string[]>> => {
 	return endpointOffsets(path, endpoint).then((offsets) => {
 		if (!offsets.ok) return offsets
 		const file = Bun.file(path)
@@ -111,7 +111,7 @@ function windowsAround(path: string, endpoint: string): Promise<Result<readonly 
 	})
 }
 
-function discoverClaude(path: string): Promise<Result<string>> {
+const discoverClaude = (path: string): Promise<Result<string>> => {
 	return windowsAround(path, CLAUDE_TOKEN_ENDPOINT).then((windows) => {
 		if (!windows.ok) return windows
 		const candidates = new Set<string>()
@@ -131,7 +131,7 @@ function discoverClaude(path: string): Promise<Result<string>> {
 	})
 }
 
-function persistConfig(path: string, config: ClientConfig): Promise<Result<void>> {
+const persistConfig = (path: string, config: ClientConfig): Promise<Result<void>> => {
 	return writePrivateJson(path, config, {
 		createDirectory: true,
 		error: 'Unable to persist Claudex client configuration',
@@ -139,7 +139,9 @@ function persistConfig(path: string, config: ClientConfig): Promise<Result<void>
 	})
 }
 
-export function loadClientConfig(options: LoadOptions = {}): Promise<Result<LoadedClientConfig>> {
+export const loadClientConfig = (
+	options: LoadOptions = {},
+): Promise<Result<LoadedClientConfig>> => {
 	const path = options.configPath ?? defaultConfigPath()
 	return Promise.all([
 		readSavedConfig(path),

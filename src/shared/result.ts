@@ -14,15 +14,15 @@ export class ProxyError extends Error {
 	}
 }
 
-export function ok<T>(value: T): Result<T> {
+export const ok = <T>(value: T): Result<T> => {
 	return { ok: true, value }
 }
 
-export function fail(
+export const fail = (
 	message: string,
 	status = 500,
 	cause?: unknown,
 	reason?: string,
-): Result<never> {
+): Result<never> => {
 	return { error: new ProxyError(message, status, cause, reason), ok: false }
 }

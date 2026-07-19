@@ -1,9 +1,9 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { chmod, mkdir, rename } from 'node:fs/promises'
 
-import { writePrivateJson } from './private-file.ts'
-import { type Result, fail, ok } from './result.ts'
-import { isRecord, nonEmpty } from './value.ts'
+import { writePrivateJson } from './runtime/private-file.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord, nonEmpty } from './shared/value.ts'
 
 const SCHEMA_VERSION = 1
 const MAX_RECORDS = 256

@@ -1,7 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk'
 
-import { type Result, fail, ok } from './result.ts'
-import { isRecord } from './value.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord } from './shared/value.ts'
 
 export const PARALLEL_TOOL_NAME = 'claude_parallel'
 export const CLIENT_TOOL_NAME = 'claude_tool'

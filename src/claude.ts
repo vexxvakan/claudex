@@ -1,8 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk'
 
-import { writePrivateJson } from './private-file.ts'
-import { type Result, fail, ok } from './result.ts'
-import { isRecord, nonEmpty } from './value.ts'
+import { writePrivateJson } from './runtime/private-file.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord, nonEmpty } from './shared/value.ts'
 
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
 const DEFAULT_REFRESH_ENDPOINT = 'https://platform.claude.com/v1/oauth/token'

@@ -1,7 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk'
 
-import { type Result, fail, ok } from './result.ts'
-import { isRecord } from './value.ts'
+import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord } from './shared/value.ts'
 
 export function parseAnthropicRequest(value: unknown): Result<Anthropic.MessageCreateParams> {
 	if (!isRecord(value)) {

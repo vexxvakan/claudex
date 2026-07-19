@@ -6,7 +6,7 @@ import { loadClientConfig, parseConfig } from './config.ts'
 
 const CLAUDE_ID = '11111111-2222-4333-8444-555555555555'
 
-function tempDirectory(): string {
+const tempDirectory = (): string => {
 	return `/tmp/claudex-config-${crypto.randomUUID()}`
 }
 
