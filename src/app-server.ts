@@ -137,7 +137,7 @@ function defaultSpawn(
 	}) as AppServerProcess
 }
 
-function redactDiagnostic(value: string): string {
+export function redactDiagnostic(value: string): string {
 	const redacted = stripVTControlCharacters(value)
 		.replace(/\s+/g, ' ')
 		.replace(/"(?:\\.|[^"\\])*"/g, '"[redacted]"')

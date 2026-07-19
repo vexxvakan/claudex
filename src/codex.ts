@@ -1,6 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk'
 
-import type { AppServerClient } from './app-server.ts'
+import { type AppServerClient, redactDiagnostic } from './app-server.ts'
 import {
 	DynamicToolBridge,
 	type ClaudeToolUse,
@@ -88,6 +88,8 @@ class Segment {
 			this.#resolve = resolve
 			this.#reject = reject
 		})
+		// Streaming callers do not await completion, but non-streaming callers still need its rejection.
+		void this.completed.catch(() => undefined)
 		this.response = new Response(
 			new ReadableStream<Uint8Array>({
 				cancel: () => {
@@ -244,8 +246,8 @@ class Segment {
 		})
 	}
 
-	error(message: string): void {
-		if (this.#closed) return
+	error(message: string): boolean {
+		if (this.#closed) return false
 		emit(this.#controller, 'error', {
 			error: { message, type: 'api_error' },
 			type: 'error',
@@ -253,6 +255,7 @@ class Segment {
 		this.#closed = true
 		this.#controller.close()
 		this.#reject(new Error(message))
+		return true
 	}
 
 	assistantValue(): { readonly content: readonly Anthropic.ContentBlock[]; readonly role: string } {
@@ -446,6 +449,13 @@ function eventIds(
 	return undefined
 }
 
+function turnError(value: unknown): string {
+	const message = isRecord(value) && isRecord(value.error) ? value.error.message : undefined
+	return typeof message === 'string'
+		? redactDiagnostic(message) || 'Codex turn failed'
+		: 'Codex turn failed'
+}
+
 function usageBreakdown(value: unknown): UsageTokens | undefined {
 	if (!isRecord(value)) {
 		return undefined
@@ -541,7 +551,9 @@ export class CodexBridge {
 		app.onNotification('turn/completed', (params) => this.#complete(params))
 		app.onNotification('error', (params) => {
 			const active = this.#active(params)
-			active?.segment?.error('Codex turn failed')
+			if (active !== undefined && isRecord(params) && params.willRetry !== true) {
+				this.#fail(active, turnError(params))
+			}
 		})
 		app.onRequest('item/tool/call', (params) => this.#toolCall(params))
 	}
@@ -793,8 +805,14 @@ export class CodexBridge {
 		try {
 			return ok(Response.json(await segment.completed))
 		} catch (error) {
-			return fail('Codex turn failed', 502, error)
+			return fail(error instanceof Error ? error.message : 'Codex turn failed', 502, error)
 		}
+	}
+
+	#fail(active: ActiveTurn, message: string): void {
+		if (active.segment?.error(message) !== true) return
+		const threadHash = this.#registry.hash(active.record.threadId).slice(0, 12)
+		this.#options.logger?.('codex.turn.error', { message, thread_id: threadHash }, 'error')
 	}
 
 	#active(params: unknown): ActiveTurn | undefined {
@@ -805,7 +823,8 @@ export class CodexBridge {
 	#complete(params: unknown): void {
 		const active = this.#active(params)
 		if (active === undefined) return
-		if (isRecord(params) && isRecord(params.turn) && params.turn.status === 'completed') {
+		const turn = isRecord(params) && isRecord(params.turn) ? params.turn : undefined
+		if (turn !== undefined && turn.status === 'completed') {
 			active.segment?.finish('end_turn')
 			if (active.segment !== undefined) {
 				active.record.messageHashes.push(
@@ -837,7 +856,7 @@ export class CodexBridge {
 				active.record.messageHashes.length,
 				...active.previousMessageHashes,
 			)
-			active.segment?.error('Codex turn failed')
+			this.#fail(active, turnError(turn))
 		}
 		active.record.active = undefined
 		active.record.lastUsedAt = Date.now()

@@ -591,3 +591,23 @@ GPT 5.6 Sol [1M]`, proving the picker kept the long-context selection instead of
 - The temporary Claude task and compiled server were removed. A separate Bun server
   opened port `8796` afterward and was left untouched. Formatting, typecheck, lint,
   73 tests with 261 assertions, compiled build, and `git diff --check` passed.
+
+### 2026-07-19 Terminal Codex error isolation
+
+- The app-server sidecar recorded the failed turn at `10:52:33.522075057Z` as:
+  `Codex ran out of room in the model's context window. Start a new thread or clear
+  earlier history before retrying.` Claudex discarded that protocol field, emitted
+  `Codex turn failed`, and rejected a completion promise that streaming callers never
+  observed. Bun treated the rejection as fatal and stopped the gateway.
+- Retryable app-server errors now leave the stream open. Terminal errors and failed
+  completion notifications emit their sanitized upstream reason, log one
+  `codex.turn.error` at error severity, and reject only the request completion. A
+  focused test reproduced the fatal stack before the fix and passes without an
+  unhandled rejection afterward.
+- A compiled isolated server on port `18797` returned a real terminal Codex error,
+  remained healthy under the same PID, and then served Claude Code `2.1.215` in bare
+  mode. The recovery turn returned exact text `CLAUDEX_ERROR_RECOVERY_OK` and completed
+  with 11,344 input and 11 output tokens.
+- The temporary Claude probes and compiled server/app-server process group were
+  stopped, and port `18797` closed. Frozen install, formatting, typecheck, lint, 75
+  tests with 266 assertions, compiled build, and `git diff --check` passed.

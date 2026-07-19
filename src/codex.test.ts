@@ -5,6 +5,7 @@ import type { AppServerClient } from './app-server.ts'
 import { CodexBridge } from './codex.ts'
 import { dynamicToolSpecs } from './dynamic-tools.ts'
 import { LineageRegistry } from './lineage.ts'
+import type { RuntimeLogger } from './log.ts'
 import { translateRequest } from './translate.ts'
 
 class FakeApp implements AppServerClient {
@@ -442,6 +443,57 @@ test('returns a non-streaming Anthropic message when streaming is disabled', asy
 			output_tokens: 12,
 		}),
 	)
+})
+
+test('keeps the gateway alive and reports the terminal Codex reason', async () => {
+	const app = new FakeApp()
+	const logs: Parameters<RuntimeLogger>[] = []
+	const bridge = new CodexBridge(app, {
+		logger: (...entry) => logs.push(entry),
+	})
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	app.notifications.get('error')?.({
+		error: { message: 'Codex is retrying' },
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+		willRetry: true,
+	})
+	const message =
+		"Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
+	app.notifications.get('error')?.({
+		error: { message },
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+		willRetry: false,
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { error: { message }, id: 'turn-1', status: 'failed' },
+	})
+	expect(await events(result.value)).toContainEqual({
+		error: { message, type: 'api_error' },
+		type: 'error',
+	})
+	expect(logs.filter(([event]) => event === 'codex.turn.error')).toEqual([
+		['codex.turn.error', expect.objectContaining({ message }), 'error'],
+	])
+})
+
+test('returns a failed turn completion reason when streaming is disabled', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const pending = bridge.createMessage({ ...baseRequest, stream: false })
+	await Bun.sleep(0)
+	const message = 'Codex rejected the request'
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { error: { message }, id: 'turn-1', status: 'failed' },
+	})
+	const result = await pending
+	expect(result.ok).toBe(false)
+	if (!result.ok) expect(result.error).toEqual(expect.objectContaining({ message, status: 502 }))
 })
 
 test('preserves Claude Code text prefill after the current user turn', async () => {
