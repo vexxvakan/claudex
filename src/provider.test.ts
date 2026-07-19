@@ -24,6 +24,39 @@ function captureResponse(captured: { value?: CapturedRequest }) {
 	}
 }
 
+test('Anthropic SDK sends only provider API-key authentication despite an ambient auth token', async () => {
+	const previous = Bun.env.ANTHROPIC_AUTH_TOKEN
+	Bun.env.ANTHROPIC_AUTH_TOKEN = 'ambient-token'
+	const captured: { value?: CapturedRequest } = {}
+	try {
+		const result = await createClaudeClient('11111111-2222-4333-8444-555555555555', {
+			credential: { apiKey: 'provider-key' },
+			fetcher: captureResponse(captured),
+		}).createMessage(
+			{
+				max_tokens: 64,
+				messages: [{ content: 'Hello', role: 'user' }],
+				model: 'haiku',
+				stream: true,
+			},
+			new Headers({
+				'anthropic-beta': 'context-1m',
+				'anthropic-version': '2023-06-01',
+				authorization: 'Bearer gateway-token',
+				'x-api-key': 'gateway-key',
+			}),
+		)
+		expect(result.ok).toBe(true)
+		expect(captured.value?.headers.get('x-api-key')).toBe('provider-key')
+		expect(captured.value?.headers.get('authorization')).toBeNull()
+		expect(captured.value?.headers.get('anthropic-beta')).toBe('context-1m')
+		expect(captured.value?.headers.get('anthropic-version')).toBe('2023-06-01')
+	} finally {
+		if (previous === undefined) delete Bun.env.ANTHROPIC_AUTH_TOKEN
+		else Bun.env.ANTHROPIC_AUTH_TOKEN = previous
+	}
+})
+
 test('Anthropic SDK preserves the Messages request and OAuth headers', async () => {
 	const previous = Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN
 	Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN = 'claude-token'

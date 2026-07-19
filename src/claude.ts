@@ -267,6 +267,8 @@ export function createClaudeClient(
 	const clientFor = (loaded: LoadedCredential, incoming: Headers): Anthropic =>
 		new Anthropic({
 			...loaded.credential,
+			apiKey: 'apiKey' in loaded.credential ? loaded.credential.apiKey : null,
+			authToken: 'authToken' in loaded.credential ? loaded.credential.authToken : null,
 			baseURL,
 			defaultHeaders: defaultHeaders(incoming, loaded.credential),
 			fetch: fetcher,
