@@ -16,10 +16,10 @@ function block(reason: string): void {
 	)
 }
 
-function commandName(value: unknown): 'contextwindow' | 'fast' | undefined {
+function commandName(value: unknown): 'compaction' | 'contextwindow' | 'fast' | undefined {
 	if (typeof value !== 'string') return undefined
 	const name = value.split(':').at(-1)
-	return name === 'fast' || name === 'contextwindow' ? name : undefined
+	return name === 'fast' || name === 'contextwindow' || name === 'compaction' ? name : undefined
 }
 
 function endpoint(): URL | undefined {
@@ -38,7 +38,6 @@ async function update(input: HookInput, command: string, argument = ''): Promise
 	if (typeof input.session_id !== 'string') throw new Error('missing session')
 	const url = endpoint()
 	if (url === undefined) throw new Error('invalid endpoint')
-	const token = Bun.env.ANTHROPIC_AUTH_TOKEN ?? Bun.env.ANTHROPIC_API_KEY ?? 'local'
 	const response = await fetch(url, {
 		body: JSON.stringify({
 			argument,
@@ -46,7 +45,7 @@ async function update(input: HookInput, command: string, argument = ''): Promise
 			session_id: input.session_id,
 		}),
 		headers: {
-			authorization: `Bearer ${token}`,
+			authorization: 'Bearer local',
 			'content-type': 'application/json',
 		},
 		method: 'POST',

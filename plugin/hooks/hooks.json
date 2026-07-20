@@ -2,7 +2,7 @@
 	"hooks": {
 		"UserPromptExpansion": [
 			{
-				"matcher": "(^|:)(fast|contextwindow)$",
+				"matcher": "(^|:)(compaction|fast|contextwindow)$",
 				"hooks": [
 					{
 						"type": "command",
