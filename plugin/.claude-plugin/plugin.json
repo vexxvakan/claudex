@@ -1,7 +1,7 @@
 {
 	"name": "claudex",
 	"displayName": "Claudex",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Control Codex fast mode and context windows from Claude Code.",
 	"author": {
 		"name": "vexxvakan"
