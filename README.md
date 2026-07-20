@@ -49,8 +49,10 @@ as the local bridge while Claude Code remains your normal interactive client.
 ### 1. Install and sign in to the clients
 
 Install Claude Code using the [official Claude Code setup guide](https://docs.anthropic.com/en/docs/claude-code/getting-started).
-Start `claude` once and complete its sign-in flow. Claudex uses the Claude Code
-installation to discover the client configuration it needs for native Claude requests.
+Start `claude` once and complete its sign-in flow. Claudex has no Anthropic login of
+its own. For native Claude passthrough, it reads Claude Code's existing platform
+credential store into process memory and returns OAuth rotations to that same store.
+It does not copy the credential into `~/.claudex` or another environment variable.
 
 Install Codex using the [official Codex CLI guide](https://help.openai.com/en/articles/11096431),
 then sign in:
@@ -99,9 +101,12 @@ Wait for a `server.ready` message. The default listener is:
 http://127.0.0.1:8787
 ```
 
-Claudex initializes Codex and checks authentication before opening that listener. If
-startup fails, fix the client login or `PATH` issue first; Claude Code cannot connect
-to a bridge that never became ready. A quick health check is:
+Before opening that listener, Claudex checks Claude Code's existing credential store
+locally and then initializes the authenticated Codex app-server. The Claude check is
+read-only: startup does not refresh credentials or contact Anthropic. Successful
+startup logs `claude.auth.ready`, `codex.process.ready`, and then `server.ready`. If a
+login is unavailable, Claudex exits before starting the listener. A quick health
+check is:
 
 ```sh
 curl http://127.0.0.1:8787/health
@@ -151,18 +156,16 @@ Claude Code's [`settings.json` documentation](https://code.claude.com/docs/en/se
 covers the available user, project, and local scopes. After editing settings, use
 `/status` inside Claude Code to confirm the file was loaded.
 
-Open `/model` to select any built-in Claude model or one of the six Claudex routes.
-The unsuffixed GPT routes use Codex's standard 272K input context. Choose the
-corresponding `-1m` route when the task needs the selectable 1.05M context:
+Open `/model` to select any built-in Claude model or one of the three Claudex routes.
+Each GPT route defaults to Codex's standard 272K input context. Use
+`/claudex:contextwindow 1m` when the current Claude Code session needs the 1.05M
+profile:
 
-| Gateway route | Model id                  |
-| ------------- | ------------------------- |
-| Sol           | `claude-gpt-5.6-sol`      |
-| Sol [1M]      | `claude-gpt-5.6-sol-1m`   |
-| Terra         | `claude-gpt-5.6-terra`    |
-| Terra [1M]    | `claude-gpt-5.6-terra-1m` |
-| Luna          | `claude-gpt-5.6-luna`     |
-| Luna [1M]     | `claude-gpt-5.6-luna-1m`  |
+| Gateway route | Model id               |
+| ------------- | ---------------------- |
+| Sol           | `claude-gpt-5.6-sol`   |
+| Terra         | `claude-gpt-5.6-terra` |
+| Luna          | `claude-gpt-5.6-luna`  |
 
 The `claude-gpt-*` ids satisfy Claude Code's gateway discovery contract. Claudex maps
 them to the corresponding `gpt-*` Codex models; they remain distinct from Claude's
@@ -173,15 +176,17 @@ GPT routes advertise the model's 128K maximum output. Claude Code commonly reque
 field, so Claudex does not lower Codex's server-managed output ceiling to that request.
 Native Claude routes continue to pass `max_tokens` through unchanged.
 
-When upgrading from older model ids, remove
-`~/.claude/cache/gateway-models.json` once and restart Claude Code so discovery cannot
-fall back to stale entries.
+The removed context-specific model ids are not compatibility aliases. When upgrading,
+select one of the three ids above, remove `~/.claude/cache/gateway-models.json`, and
+restart Claude Code so discovery cannot fall back to stale entries.
 
 ### 5. Install the Claude Code plugin
 
-The plugin adds session controls without replacing Claude Code's built-in commands:
+The plugin adds session controls for the gateway and selects how Claude Code's built-in
+`/compact` is handled:
 
 ```text
+/claudex:compaction [claude|codex]
 /claudex:fast
 /claudex:contextwindow [1m|252k]
 ```
@@ -202,13 +207,43 @@ claude --plugin-dir ./plugin
 Fast mode selects Codex's priority service tier, which has increased usage. Context
 selection is scoped to the current Claude Code session. `1m` selects the 1.05M
 profile; `252k` selects the Codex-standard profile and reports its actual limits:
-272K configured, 258.4K effective, and compaction at 244.8K.
+272K configured, 258.4K effective, and compaction at 244.8K. Confirmed controls are
+stored privately under `~/.claudex`, survive gateway restarts, and clear at session end.
 
-Run the same control command twice within five minutes to confirm a change. Fast mode
-changes only the service tier on the existing Codex thread. A context change starts a
-new physical thread with the complete current history. When moving oversized history
-to the standard profile, Claudex first compacts it under the long-context profile,
-then resumes that new thread with the standard limits.
+Claude Code derives `/context` from its active client-side model identity rather than
+the gateway's `max_input_tokens` discovery field. Its `[1m]` model suffix makes the
+meter show 1M, but the plugin hook cannot add or remove that suffix when a session-scoped
+context control changes. After confirming a context change, the plugin reports the exact
+`/model` command that synchronizes Claude Code's client-side meter. The `[1m]` text is a
+Claude Code annotation stripped before inference; it is not another Claudex model or a
+gateway alias. `/claudex:contextwindow` reports the app-server profile actually used for
+subsequent Codex turns.
+
+Run `fast` or `contextwindow` twice within five minutes to confirm a costly change.
+`compaction` changes immediately; omit its argument to report the current mode. Fast mode
+changes only the service tier on the existing Codex thread. A context change starts a new
+physical thread with the complete current history. When moving oversized history to the
+standard profile, Claudex first compacts it under the long-context profile, then resumes that
+new thread with the standard limits.
+
+Compaction defaults to `claude`. In that mode, Claudex recognizes Claude Code's exact
+built-in `/compact` envelope, removes tools from the summary turn, and replaces oversized
+historical tool results and generated skill references until its preflight estimate fits below
+244.8K. If Codex still rejects that summary turn, Claudex returns the failure directly instead
+of starting native recovery behind Claude Code's progress bar.
+
+In `codex` mode, built-in `/compact` runs one `thread/compact/start` operation on the
+existing physical Codex thread and waits up to ten minutes. Claudex emits the returned
+encrypted context as an Anthropic compaction block, then runs a tool-free compatibility
+summary on that already-compacted thread because Claude Code still requires `<summary>`
+text to finish its command. Current app-server versions store the opaque encrypted item in
+the committed local Codex rollout but do not forward it through the public compaction item
+notification, so Claudex reads that one item from the app-server-provided rollout path. It
+does not decrypt, rewrite, or log the item. The next normal turn is rebound to the same
+physical thread, including across a gateway restart. An unbound session fails with guidance
+instead of seeding a replacement thread or silently falling back to Claude mode. Claudex
+reports before/after usage when Codex supplies it, but does not enforce a reduction ratio or
+invoke a second native pass.
 
 Claude Code's footer continues to show the route selected in `/model`; plugin hooks
 cannot rewrite that picker label. The command confirmation reports the server-side
@@ -230,6 +265,15 @@ claude -p 'Reply with exactly CLAUDEX_OK. Do not use tools.'
 If the response is `CLAUDEX_OK`, Claude Code reached the local bridge, Claudex reached
 Codex, and the response made the trip back through the unchanged Claude Code client.
 
+## Claude Desktop limitation
+
+Claude Desktop does not use `ANTHROPIC_BASE_URL` from `~/.claude/settings.json` for
+provider routing. Its supported local third-party inference mode is a separate
+deployment, not an additive provider, and it accepts only Anthropic model routes.
+Claudex's `claude-gpt-*` routes therefore cannot be appended to Desktop's built-in
+model picker today; use the Claude Code CLI for additive Claude and Claudex selection.
+See Anthropic's [Desktop gateway guidance](https://code.claude.com/docs/en/llm-gateway-connect#desktop-app).
+
 ## What stays the same
 
 - Claude Code remains the agent and the user-facing interface.
@@ -241,16 +285,14 @@ Codex, and the response made the trip back through the unchanged Claude Code cli
 What changes is the model behind the Anthropic-compatible endpoint. That is the point:
 you can test Codex without first migrating every surrounding piece of your workflow.
 
-## Optional server switches
+## Optional port
 
-Claudex has useful defaults. These variables control the bridge process itself; they
-are not required for the Claude Code setup above.
+The bridge listens on `127.0.0.1:8787` by default. `PORT` can change only the local
+listener:
 
-| Variable                   | Purpose                                                               |
-| -------------------------- | --------------------------------------------------------------------- |
-| `PORT`                     | Run the bridge on another local port, such as `PORT=8790 bun run dev` |
-| `CLAUDEX_MODEL`            | Set a server-side gateway model override                              |
-| `CLAUDEX_REASONING_EFFORT` | Set `low`, `medium`, `high`, or `max` for the gateway                 |
+| Variable | Purpose                                                               |
+| -------- | --------------------------------------------------------------------- |
+| `PORT`   | Run the bridge on another local port, such as `PORT=8790 bun run dev` |
 
 If you change `PORT`, change `ANTHROPIC_BASE_URL` to match it. Keep the address on
 `127.0.0.1` unless you have a specific reason to expose the service; the default is
@@ -260,9 +302,17 @@ local on purpose.
 
 ### Claudex exits before `server.ready`
 
-Usually one of the two clients is not available to the process that launched Bun.
-Check `command -v claude`, complete the Claude Code sign-in, and run `codex --login`.
-If you use multiple shells, compare their `PATH`, `HOME`, and `CODEX_HOME` values.
+Read the preceding `claude.auth.error` or `codex.startup.error`. Complete the official
+Claude Code sign-in with `claude auth login`, or run `codex --login` for a Codex auth
+failure, then start Claudex again. If you use multiple shells, compare their `PATH`,
+`HOME`, and `CODEX_HOME` values.
+
+### Native Claude requests report missing credentials
+
+Confirm `claude auth status` reports `"loggedIn": true`. Claude Code currently stores
+subscription credentials in macOS Keychain, `~/.claude/.credentials.json` on Linux
+and WSL, and `%USERPROFILE%\.claude\.credentials.json` on native Windows. Claudex
+uses those same locations and does not create a replacement credential store.
 
 ### Claude Code returns `401`
 
@@ -308,8 +358,14 @@ claude -p 'Reply with exactly CLAUDEX_OK. Do not use tools.'
 
 - The HTTP server binds to loopback by default.
 - Codex authentication stays with Codex's own app-server and `CODEX_HOME`.
-- Claude authentication stays with Claude Code's credential store or the supported
-  environment overrides.
+- Claude authentication stays with Claude Code. Native Claude passthrough necessarily
+  holds its OAuth bearer token in memory while sending the request to Anthropic, then
+  discards it with normal process state.
+- OAuth rotation updates only the existing Claude Code store from which the token was
+  read. Claudex does not create a login, credential copy, or credential environment
+  variable.
+- Claudex does not read any `CLAUDEX_*` environment configuration. Model and effort
+  selections come from Claude Code requests; Codex account state comes from app-server.
 - Claudex does not log prompts, tool contents, or credentials.
 - A small private config under `~/.claudex` stores the client metadata needed to start;
   it does not store conversation text.

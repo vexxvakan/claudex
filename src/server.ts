@@ -166,8 +166,8 @@ export function modelList(): unknown {
 			context_management: {
 				clear_thinking_20251015: unsupported,
 				clear_tool_uses_20250919: unsupported,
-				compact_20260112: unsupported,
-				supported: false,
+				compact_20260112: supported,
+				supported: true,
 			},
 			effort: {
 				high: supported,
@@ -283,6 +283,7 @@ function handleMessage(
 			.createMessage(parsed.value, {
 				...controls,
 				...(isSessionId(sessionId) ? { sessionId } : {}),
+				signal: request.signal,
 			})
 			.then((upstream) => {
 				if (!upstream.ok) {
@@ -310,9 +311,14 @@ function handleSessionControl(
 	return parseBody(request).then((body) => {
 		if (!body.ok) return errorResponse(body.error.message, body.error.status)
 		const result = sessionControls.apply(body.value)
-		return result.ok
-			? jsonResponse(result.value)
-			: errorResponse(result.error.message, result.error.status)
+		if (!result.ok) return errorResponse(result.error.message, result.error.status)
+		return sessionControls
+			.save()
+			.then((saved) =>
+				saved.ok
+					? jsonResponse(result.value)
+					: errorResponse(saved.error.message, saved.error.status),
+			)
 	})
 }
 

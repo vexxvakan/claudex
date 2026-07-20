@@ -87,6 +87,8 @@ export const toolInstructions = (options: {
 		`Before calling ${PARALLEL_TOOL_NAME}, make sure every child is already loaded or was returned by discovery in this turn. If any child is missing, discover it first and retry; ${PARALLEL_TOOL_NAME} never performs discovery.`,
 		'Do not call independent client tools one at a time.',
 		'Call a client tool directly only when there is exactly one call or a later call depends on an earlier result.',
+		'Pipe output through head, tail, or grep to reduce result size. Avoid cat on large files - use Read with offset/limit instead.',
+		'Use offset and limit parameters to read only the sections you need. Avoid re-reading entire files when you only need a few lines.',
 	]
 	if (options.deferredToolsAvailable) {
 		instructions.push(

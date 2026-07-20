@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import type Anthropic from '@anthropic-ai/sdk'
 
 import { seededHistoryItems } from './history.ts'
 
@@ -78,4 +79,28 @@ test('omits the blank user item for reminder-only history', () => {
 	if (!result.ok) return
 	expect(result.value).toHaveLength(1)
 	expect(result.value[0]).toEqual(expect.objectContaining({ role: 'developer' }))
+})
+
+test('seeds native compaction blocks as opaque Codex history items', () => {
+	const messages = [
+		{
+			content: [
+				{
+					content: 'Earlier conversation context was compacted by Codex.',
+					encrypted_content: 'opaque-codex-compaction',
+					type: 'compaction' as const,
+				},
+			],
+			role: 'assistant' as const,
+		},
+	]
+	const result = seededHistoryItems(
+		messages as unknown as Anthropic.MessageCreateParams['messages'],
+		[],
+	)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	expect(result.value).toEqual([
+		{ encrypted_content: 'opaque-codex-compaction', type: 'compaction' },
+	])
 })

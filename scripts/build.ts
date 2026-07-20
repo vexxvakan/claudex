@@ -1,7 +1,7 @@
 import { chmod, copyFile, mkdir, rename, rm } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 
-import { resolveCodexExecutable } from '../src/app-server.ts'
+import { resolveCodexExecutable } from '../src/codex/app-server/executable.ts'
 
 export interface BuildPaths {
 	readonly entrypoint: string

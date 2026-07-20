@@ -1,7 +1,9 @@
 dist/
+/generated/
 node_modules/
 .env
 .env.*
 !.env.example
 coverage/
 *.log
+docs/superpowers/

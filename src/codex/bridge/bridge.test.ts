@@ -1,5 +1,8 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import { expect, test } from 'bun:test'
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { JsonValue } from '../../../generated/app-server/serde_json/JsonValue.ts'
 
 import type { AppServerClient } from '../app-server/client.ts'
@@ -32,6 +35,8 @@ type FakeResponse = (message: ClientRequestInput, app: FakeApp) => unknown | Pro
 
 const defaultFakeResponse: FakeResponse = (message, app) => {
 	if (message.method === 'thread/start') return { thread: { id: 'thread-1' } }
+	if (message.method === 'thread/resume') return { thread: { id: 'thread-1', path: null } }
+	if (message.method === 'thread/read') return { thread: { id: 'thread-1', path: null } }
 	if (message.method === 'turn/start') {
 		return app.turnStart ?? Promise.resolve({ turn: { id: 'turn-1' } })
 	}
@@ -112,6 +117,17 @@ assistant: found the stale entry
 </session>
 
 Write the title in the predominant language of the session — a stray word or code token in another language doesn't change it. Ignore the language of the examples above.`
+
+const compactCommand = (): Anthropic.MessageParam => ({
+	content: [
+		{ text: '<command-name>/compact</command-name>', type: 'text' },
+		{
+			text: 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Return an <summary> block.',
+			type: 'text',
+		},
+	],
+	role: 'user',
+})
 
 const numberedThreads = (): FakeResponse => {
 	let thread = 0
@@ -424,13 +440,10 @@ test('appends Claudex progress guidance to the complete Claude Code base instruc
 	)
 })
 
-test('uses the selectable 1M route without changing the upstream model', async () => {
+test('uses the selectable 1M profile without changing the model identity', async () => {
 	const app = createFakeApp()
 	const bridge = createCodexBridge(app)
-	const result = await bridge.createMessage({
-		...baseRequest,
-		model: 'claude-gpt-5.6-luna-1m',
-	})
+	const result = await bridge.createMessage(baseRequest, { contextWindow: 'long' })
 	expect(result.ok).toBe(true)
 	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
 		expect.objectContaining({
@@ -568,6 +581,8 @@ test('starts a fully seeded thread when a context switch returns to an older sco
 
 test('compacts oversized history under 1M before resuming a fresh standard thread', async () => {
 	let thread = 0
+	let fallbackDelivered = false
+	let fallback: ReturnType<typeof setTimeout> | undefined
 	const app = createFakeApp((message, fake) => {
 		if (message.method === 'thread/start') {
 			thread += 1
@@ -576,11 +591,29 @@ test('compacts oversized history under 1M before resuming a fresh standard threa
 		if (message.method === 'thread/compact/start') {
 			const threadId = message.params.threadId
 			queueMicrotask(() => {
+				fake.notifications.get('item/completed')?.({
+					completedAtMs: Date.now(),
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId,
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('rawResponseItem/completed')?.({
+					item: {
+						encrypted_content: 'opaque-codex-compaction',
+						id: 'compact-item',
+						type: 'compaction',
+					},
+					threadId,
+					turnId: 'compact-turn',
+				})
+			})
+			fallback = setTimeout(() => {
+				fallbackDelivered = true
 				fake.notifications.get('turn/completed')?.({
 					threadId,
 					turn: { id: 'compact-turn', status: 'completed' },
 				})
-			})
+			}, 25)
 			return {}
 		}
 		return defaultFakeResponse(message, fake)
@@ -624,7 +657,9 @@ test('compacts oversized history under 1M before resuming a fresh standard threa
 		},
 		{ contextWindow: 'standard', sessionId },
 	)
+	if (fallback !== undefined) clearTimeout(fallback)
 	expect(second.ok).toBe(true)
+	expect(fallbackDelivered).toBe(false)
 	const starts = app.requests.filter((request) => request.method === 'thread/start')
 	expect(starts).toHaveLength(2)
 	expect(starts[1]?.params).toEqual(
@@ -648,6 +683,762 @@ test('compacts oversized history under 1M before resuming a fresh standard threa
 	expect(
 		JSON.stringify(app.requests.findLast((request) => request.method === 'thread/inject_items')),
 	).toContain('long response')
+	if (second.ok) {
+		app.notifications.get('turn/completed')?.({
+			threadId: 'thread-2',
+			turn: { id: 'turn-1', status: 'completed' },
+		})
+		const body = await second.value.text()
+		expect(body).toContain('"type":"compaction_delta"')
+		expect(body).toContain('opaque-codex-compaction')
+	}
+})
+
+test('uses deprecated thread compacted notifications as a compaction lifecycle fallback', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	app.notifications.get('thread/compacted')?.({ threadId: 'thread-1', turnId: 'turn-1' })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const body = await result.value.text()
+	expect(body).toContain('"type":"compaction_delta"')
+})
+
+test('compacts and retries once when Codex rejects a seeded turn for context size', async () => {
+	let turn = 0
+	const logs: string[] = []
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('item/completed')?.({
+					completedAtMs: Date.now(),
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app, { logger: (event) => logs.push(event) })
+	const result = await bridge.createMessage(baseRequest, { contextWindow: 'long' })
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+
+	const contextError = {
+		additionalDetails: null,
+		codexErrorInfo: 'contextWindowExceeded',
+		message: "Codex ran out of room in the model's context window.",
+	}
+	app.notifications.get('error')?.({
+		error: contextError,
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+		willRetry: false,
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { error: contextError, id: 'turn-1', status: 'failed' },
+	})
+	await Bun.sleep(25)
+
+	expect(app.requests.map((request) => request.method)).toEqual([
+		'thread/start',
+		'turn/start',
+		'thread/compact/start',
+		'turn/start',
+	])
+	const starts = app.requests.filter((request) => request.method === 'turn/start')
+	expect(starts[1]?.params).toEqual(starts[0]?.params)
+	expect(logs).toContain('codex.turn.recovered')
+	expect(logs).not.toContain('codex.turn.error')
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'compacted answer',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-2',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-2', status: 'completed' },
+	})
+	const body = await result.value.text()
+	expect(body).toContain('compacted answer')
+	expect(body).toContain('"type":"compaction_delta"')
+})
+
+test('prepares Claude Code manual compact as a bounded tool-free summary turn', async () => {
+	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app, {
+		logger: (event, fields) => logs.push({ event, fields }),
+	})
+	const result = await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				{
+					content: [{ id: 'skill-1', input: {}, name: 'Skill', type: 'tool_use' }],
+					role: 'assistant',
+				},
+				{
+					content: [
+						{ content: 'loaded', tool_use_id: 'skill-1', type: 'tool_result' },
+						{
+							text: `Base directory for this skill: /tmp/skill\n${'large '.repeat(300_000)}`,
+							type: 'text',
+						},
+					],
+					role: 'user',
+				},
+				{
+					content: [
+						{ text: '<command-name>/compact</command-name>', type: 'text' },
+						{
+							text: 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Return an <summary> block.',
+							type: 'text',
+						},
+					],
+					role: 'user',
+				},
+			],
+			tools: [
+				{
+					input_schema: { properties: {}, type: 'object' },
+					name: 'Read',
+				},
+			],
+		},
+		{ contextWindow: 'long', sessionId: 'claude-session-1' },
+	)
+	expect(result.ok).toBe(true)
+	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
+		expect.objectContaining({ dynamicTools: [] }),
+	)
+	expect(app.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ effort: 'medium' }),
+	)
+	expect(
+		JSON.stringify(app.requests.find((request) => request.method === 'thread/inject_items')),
+	).not.toContain('large large')
+	expect(logs.map(({ event }) => event)).toContain('codex.compact.prepare')
+
+	const contextError = {
+		codexErrorInfo: 'contextWindowExceeded',
+		message: "Codex ran out of room in the model's context window.",
+	}
+	app.notifications.get('error')?.({
+		error: contextError,
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+		willRetry: false,
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { error: contextError, id: 'turn-1', status: 'failed' },
+	})
+	await Bun.sleep(0)
+	expect(app.requests.some((request) => request.method === 'thread/compact/start')).toBe(false)
+	if (result.ok) {
+		expect(await events(result.value)).toContainEqual({
+			error: { message: contextError.message, type: 'api_error' },
+			type: 'error',
+		})
+	}
+})
+
+test('rejects Codex manual compact without an existing session thread', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const result = await bridge.createMessage(
+		{ ...baseRequest, messages: [compactCommand()] },
+		{ compaction: 'codex', sessionId: 'claude-session-1' },
+	)
+	expect(result).toEqual(
+		expect.objectContaining({
+			error: expect.objectContaining({
+				message: expect.stringContaining('Complete a normal Codex turn'),
+				status: 409,
+			}),
+			ok: false,
+		}),
+	)
+	expect(app.requests.some((request) => request.method === 'thread/start')).toBe(false)
+})
+
+test('uses one native compaction block then continues the same session thread', async () => {
+	let turn = 0
+	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
+	const registry = LineageRegistry.ephemeral()
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'thread/start') return { thread: { id: 'thread-1' } }
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('turn/started')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'inProgress' },
+				})
+				fake.notifications.get('rawResponseItem/completed')?.({
+					item: {
+						encrypted_content: 'opaque-native-compaction',
+						id: 'compact-item',
+						type: 'compaction',
+					},
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('item/completed')?.({
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('turn/completed')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'completed' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app, {
+		logger: (event, fields) => logs.push({ event, fields }),
+		registry,
+	})
+	const sessionId = 'claude-session-1'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	expect(first.ok).toBe(true)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'Seed answer',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+
+	const compact = await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				...baseRequest.messages,
+				{ content: 'Seed answer', role: 'assistant' },
+				compactCommand(),
+			],
+		},
+		{ compaction: 'codex', sessionId },
+	)
+	expect(compact.ok).toBe(true)
+	await Bun.sleep(0)
+	expect(app.requests.filter((request) => request.method === 'thread/compact/start')).toHaveLength(
+		1,
+	)
+	expect(app.requests.filter((request) => request.method === 'turn/start')).toHaveLength(2)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: '<summary>Native summary lineage</summary>',
+		itemId: 'summary-item',
+		threadId: 'thread-1',
+		turnId: 'turn-2',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-2', status: 'completed' },
+	})
+	if (!compact.ok) return
+	const body = await compact.value.text()
+	expect(body).toContain('opaque-native-compaction')
+	expect(body).toContain('<summary>Native summary lineage</summary>')
+	expect(body.indexOf('compaction_delta')).toBeLessThan(body.indexOf('Native summary lineage'))
+
+	await Bun.sleep(0)
+	const restartedBridge = createCodexBridge(app, {
+		logger: (event, fields) => logs.push({ event, fields }),
+		registry,
+	})
+	const continued = await restartedBridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				{
+					content: [
+						'This session is being continued from a previous conversation. Summary:',
+						'Native summary lineage',
+						'',
+						'Claude Code continuation metadata line one.',
+						'Claude Code continuation metadata line two.',
+					].join('\n'),
+					role: 'user',
+				},
+				{ content: 'Continue normally.', role: 'user' },
+			],
+		},
+		{ compaction: 'codex', sessionId },
+	)
+	expect(continued.ok).toBe(true)
+	expect(app.requests.filter((request) => request.method === 'thread/start')).toHaveLength(1)
+	expect(app.requests.findLast((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ threadId: 'thread-1' }),
+	)
+	expect(logs.map(({ event }) => event)).toEqual(
+		expect.arrayContaining(['codex.compact.start', 'codex.compact.block', 'codex.compact.rebind']),
+	)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-3', status: 'completed' },
+	})
+	if (continued.ok) await continued.value.text()
+})
+
+test('reads encrypted native compaction from the app-server rollout', async () => {
+	const directory = await mkdtemp(join(tmpdir(), 'claudex-compaction-'))
+	const rolloutPath = join(directory, 'rollout.jsonl')
+	await writeFile(rolloutPath, '')
+	try {
+		let turn = 0
+		const app = createFakeApp((message, fake) => {
+			if (message.method === 'thread/start') {
+				return { thread: { id: 'thread-1', path: rolloutPath } }
+			}
+			if (message.method === 'turn/start') {
+				turn += 1
+				if (turn === 2) {
+					setTimeout(() => {
+						fake.notifications.get('item/agentMessage/delta')?.({
+							delta: '<summary>Native rollout summary</summary>',
+							itemId: 'summary-item',
+							threadId: 'thread-1',
+							turnId: 'turn-2',
+						})
+						fake.notifications.get('turn/completed')?.({
+							threadId: 'thread-1',
+							turn: { id: 'turn-2', status: 'completed' },
+						})
+					}, 0)
+				}
+				return { turn: { id: `turn-${turn}` } }
+			}
+			if (message.method === 'thread/compact/start') {
+				return appendFile(
+					rolloutPath,
+					`${JSON.stringify({
+						payload: {
+							replacement_history: [
+								{
+									encrypted_content: 'opaque-rollout-compaction',
+									id: 'compact-item',
+									type: 'compaction',
+								},
+							],
+						},
+						timestamp: new Date().toISOString(),
+						type: 'compacted',
+					})}\n`,
+				).then(() => {
+					queueMicrotask(() => {
+						fake.notifications.get('item/completed')?.({
+							item: { id: 'compact-item', type: 'contextCompaction' },
+							threadId: 'thread-1',
+							turnId: 'compact-turn',
+						})
+						fake.notifications.get('turn/completed')?.({
+							threadId: 'thread-1',
+							turn: { id: 'compact-turn', status: 'completed' },
+						})
+					})
+					return {}
+				})
+			}
+			return defaultFakeResponse(message, fake)
+		})
+		const bridge = createCodexBridge(app, { compactionTimeoutMs: 25 })
+		const sessionId = 'claude-session-rollout'
+		const first = await bridge.createMessage(baseRequest, { sessionId })
+		app.notifications.get('turn/completed')?.({
+			threadId: 'thread-1',
+			turn: { id: 'turn-1', status: 'completed' },
+		})
+		if (first.ok) await first.value.text()
+		await Bun.sleep(0)
+
+		const compact = await bridge.createMessage(
+			{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+			{ compaction: 'codex', sessionId },
+		)
+		expect(compact.ok).toBe(true)
+		if (!compact.ok) return
+		const body = await compact.value.text()
+		expect(body).toContain('opaque-rollout-compaction')
+		expect(body).toContain('<summary>Native rollout summary</summary>')
+		expect(
+			app.requests.filter((request) => request.method === 'thread/compact/start'),
+		).toHaveLength(1)
+	} finally {
+		await rm(directory, { force: true, recursive: true })
+	}
+})
+
+test('waits for encrypted native compaction content before starting the summary turn', async () => {
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('item/completed')?.({
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('turn/completed')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'completed' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
+	const sessionId = 'claude-session-1'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+	const compact = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	expect(compact.ok).toBe(true)
+	await Bun.sleep(0)
+	expect(app.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1)
+	const overlap = await bridge.createMessage(baseRequest, { sessionId })
+	expect(overlap).toEqual(
+		expect.objectContaining({
+			error: expect.objectContaining({ status: 409 }),
+			ok: false,
+		}),
+	)
+	if (compact.ok) await compact.value.body?.getReader().cancel()
+	await Bun.sleep(0)
+	expect(app.requests.some((request) => request.method === 'turn/interrupt')).toBe(true)
+})
+
+test('falls back to a generic summary after native commit when summary generation fails', async () => {
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('rawResponseItem/completed')?.({
+					item: {
+						encrypted_content: 'opaque-native-compaction',
+						id: 'compact-item',
+						type: 'compaction',
+					},
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('item/completed')?.({
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('turn/completed')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'completed' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
+	const sessionId = 'claude-session-1'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+	const compact = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	await Bun.sleep(0)
+	app.notifications.get('error')?.({
+		error: { message: 'summary failed' },
+		threadId: 'thread-1',
+		turnId: 'turn-2',
+		willRetry: false,
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { error: { message: 'summary failed' }, id: 'turn-2', status: 'failed' },
+	})
+	expect(compact.ok).toBe(true)
+	if (!compact.ok) return
+	const body = await compact.value.text()
+	expect(body).toContain('opaque-native-compaction')
+	expect(body).toContain('Codex app-server compaction completed')
+	expect(body).not.toContain('summary failed')
+})
+
+test('interrupts a native compaction when its watchdog expires', async () => {
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('turn/started')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'inProgress' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app, { compactionTimeoutMs: 5 })
+	const sessionId = 'claude-session-1'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+	const compact = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	expect(compact.ok).toBe(true)
+	if (!compact.ok) return
+	const body = await compact.value.text()
+	expect(body).toContain('Codex history compaction timed out')
+	expect(app.requests).toContainEqual({
+		method: 'turn/interrupt',
+		params: { threadId: 'thread-1', turnId: 'compact-turn' },
+	})
+})
+
+test('auto-reconciles a cancelled post-commit summary onto the same thread', async () => {
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('rawResponseItem/completed')?.({
+					item: {
+						encrypted_content: 'opaque-native-compaction',
+						id: 'compact-item',
+						type: 'compaction',
+					},
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('item/completed')?.({
+					item: { id: 'compact-item', type: 'contextCompaction' },
+					threadId: 'thread-1',
+					turnId: 'compact-turn',
+				})
+				fake.notifications.get('turn/completed')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'completed' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
+	const sessionId = 'claude-session-1'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+	const compact = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	expect(compact.ok).toBe(true)
+	await Bun.sleep(0)
+	if (compact.ok) await compact.value.body?.getReader().cancel()
+	await Bun.sleep(0)
+	const continued = await bridge.createMessage(
+		{ ...baseRequest, messages: [{ content: 'Queued after cancel', role: 'user' }] },
+		{ compaction: 'codex', sessionId },
+	)
+	expect(continued.ok).toBe(true)
+	expect(app.requests.filter((request) => request.method === 'thread/start')).toHaveLength(1)
+	expect(app.requests.findLast((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ threadId: 'thread-1' }),
+	)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-3', status: 'completed' },
+	})
+	if (continued.ok) await continued.value.text()
+})
+
+test('does not run native compaction again after a committed response is cancelled', async () => {
+	let compactStarts = 0
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			compactStarts += 1
+			if (compactStarts === 1) {
+				queueMicrotask(() => {
+					fake.notifications.get('rawResponseItem/completed')?.({
+						item: {
+							encrypted_content: 'opaque-native-compaction',
+							id: 'compact-item',
+							type: 'compaction',
+						},
+						threadId: 'thread-1',
+						turnId: 'compact-turn',
+					})
+					fake.notifications.get('item/completed')?.({
+						item: { id: 'compact-item', type: 'contextCompaction' },
+						threadId: 'thread-1',
+						turnId: 'compact-turn',
+					})
+					fake.notifications.get('turn/completed')?.({
+						threadId: 'thread-1',
+						turn: { id: 'compact-turn', status: 'completed' },
+					})
+				})
+			}
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
+	const sessionId = 'claude-session-no-retry'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+
+	const compact = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	await Bun.sleep(0)
+	if (compact.ok) await compact.value.body?.getReader().cancel()
+	await Bun.sleep(0)
+
+	const repeated = await bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()] },
+		{ compaction: 'codex', sessionId },
+	)
+	if (repeated.ok) await repeated.value.body?.getReader().cancel()
+	expect(repeated).toEqual(
+		expect.objectContaining({
+			error: expect.objectContaining({ status: 409 }),
+			ok: false,
+		}),
+	)
+	expect(compactStarts).toBe(1)
+})
+
+test('cancels native compaction when the incoming request signal aborts', async () => {
+	let turn = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		if (message.method === 'thread/compact/start') {
+			queueMicrotask(() => {
+				fake.notifications.get('turn/started')?.({
+					threadId: 'thread-1',
+					turn: { id: 'compact-turn', status: 'inProgress' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
+	const sessionId = 'claude-session-abort'
+	const first = await bridge.createMessage(baseRequest, { sessionId })
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+
+	const controller = new AbortController()
+	const turnOptions = { compaction: 'codex' as const, sessionId, signal: controller.signal }
+	const compact = bridge.createMessage(
+		{ ...baseRequest, messages: [...baseRequest.messages, compactCommand()], stream: false },
+		turnOptions,
+	)
+	await Bun.sleep(0)
+	controller.abort()
+	await Bun.sleep(0)
+	const result = await compact
+	const interruptCount = app.requests.filter(
+		(request) => request.method === 'turn/interrupt',
+	).length
+	expect(result).toEqual(expect.objectContaining({ ok: false }))
+	expect(interruptCount).toBe(1)
+})
+
+test('does not start Codex work for an already-aborted request', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const controller = new AbortController()
+	controller.abort()
+	const result = await bridge.createMessage(baseRequest, { signal: controller.signal })
+	expect(result).toEqual(
+		expect.objectContaining({ error: expect.objectContaining({ status: 499 }), ok: false }),
+	)
+	expect(app.requests).toEqual([])
 })
 
 test('preserves agent message boundaries with reasoning and token accounting', async () => {
@@ -867,15 +1658,15 @@ test('routes disabled Codex web search through Claude Code discovery instruction
 	expect(JSON.stringify(start?.params)).not.toContain('"name":"claude_tools"')
 })
 
-test('normalizes Claude Code 1M suffix while resuming parallel tool results', async () => {
+test('resumes parallel tool results under the explicit long-context profile', async () => {
 	const app = createFakeApp()
 	let startTurn!: (value: unknown) => void
 	app.turnStart = new Promise((resolve) => {
 		startTurn = resolve
 	})
 	const bridge = createCodexBridge(app)
-	const longContextRequest = { ...baseRequest, model: 'claude-gpt-5.6-luna-1m[1m]' }
-	const creating = bridge.createMessage(longContextRequest)
+	const longContextRequest = { ...baseRequest, model: 'claude-gpt-5.6-luna' }
+	const creating = bridge.createMessage(longContextRequest, { contextWindow: 'long' })
 	await Bun.sleep(0)
 	expect(app.requests.some((request) => request.method === 'turn/start')).toBe(true)
 	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
@@ -918,29 +1709,32 @@ test('normalizes Claude Code 1M suffix while resuming parallel tool results', as
 		.map((event) => event as { content_block?: { id?: string; type?: string } })
 		.filter((event) => event.content_block?.type === 'tool_use')
 	expect(toolUses).toHaveLength(2)
-	const second = await bridge.createMessage({
-		...longContextRequest,
-		messages: [
-			...baseRequest.messages,
-			{
-				content: toolUses.map((event, index) => ({
-					id: event.content_block?.id ?? '',
-					input: index === 0 ? { pattern: 'src/*.ts' } : { path: 'src', pattern: 'Bun.serve' },
-					name: index === 0 ? 'Glob' : 'Grep',
-					type: 'tool_use' as const,
-				})),
-				role: 'assistant',
-			},
-			{
-				content: toolUses.map((event, index) => ({
-					content: `result-${index}`,
-					tool_use_id: event.content_block?.id ?? '',
-					type: 'tool_result' as const,
-				})),
-				role: 'user',
-			},
-		],
-	})
+	const second = await bridge.createMessage(
+		{
+			...longContextRequest,
+			messages: [
+				...baseRequest.messages,
+				{
+					content: toolUses.map((event, index) => ({
+						id: event.content_block?.id ?? '',
+						input: index === 0 ? { pattern: 'src/*.ts' } : { path: 'src', pattern: 'Bun.serve' },
+						name: index === 0 ? 'Glob' : 'Grep',
+						type: 'tool_use' as const,
+					})),
+					role: 'assistant',
+				},
+				{
+					content: toolUses.map((event, index) => ({
+						content: `result-${index}`,
+						tool_use_id: event.content_block?.id ?? '',
+						type: 'tool_result' as const,
+					})),
+					role: 'user',
+				},
+			],
+		},
+		{ contextWindow: 'long' },
+	)
 	expect(second.ok).toBe(true)
 	expect(await pending).toEqual({
 		contentItems: [
@@ -959,7 +1753,7 @@ test('normalizes Claude Code 1M suffix while resuming parallel tool results', as
 		const secondEvents = await events(second.value)
 		expect(secondEvents[0]).toEqual(
 			expect.objectContaining({
-				message: expect.objectContaining({ model: 'claude-gpt-5.6-luna-1m' }),
+				message: expect.objectContaining({ model: 'claude-gpt-5.6-luna' }),
 			}),
 		)
 	}
@@ -1365,6 +2159,7 @@ test('does not resume a persisted thread whose scope omits Claudex base instruct
 		lastUsedAt: Date.now(),
 		messageHashes: [],
 		scopeHash: registry.hash({
+			contextWindow: 272_000,
 			instructions: translated.value.instructions,
 			model: translated.value.model,
 			responseModel: 'claude-gpt-5.6-luna',
@@ -1391,6 +2186,7 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 		lastUsedAt: Date.now(),
 		messageHashes: [],
 		scopeHash: registry.hash({
+			contextWindow: 272_000,
 			instructions: `${translated.value.instructions}\n\n${toolInstructions({
 				clientToolSearch: false,
 				codexWebSearchDisabled: false,

@@ -3,6 +3,7 @@ import { createClaudeClient } from './claude.ts'
 import { createAppServerClient } from './codex/app-server/client.ts'
 import { deleteLegacyTitleThreads } from './codex/app-server/maintenance.ts'
 import { createCodexBridge } from './codex/bridge/bridge.ts'
+import { openSessionControlStore } from './control.ts'
 import { openLineageRegistry } from './lineage.ts'
 import { loadClientConfig } from './runtime/config.ts'
 import { configureLogging, writeLog } from './runtime/log.ts'
@@ -59,6 +60,10 @@ if (!loaded.ok) {
 				logger: writeLog,
 				registry: registry.value,
 			})
+			const controls = await openSessionControlStore()
+			if (!controls.ok) {
+				writeLog('config.session_controls.error', { error: controls.error.message }, 'warning')
+			}
 			server = createServer({
 				authToken: 'local',
 				claudeClient: createClaudeClient(loaded.value.config.claudeClientId, {
@@ -68,6 +73,7 @@ if (!loaded.ok) {
 				hostname: '127.0.0.1',
 				logger: writeLog,
 				port: Number.isFinite(port) && port > 0 ? port : 8787,
+				...(controls.ok ? { sessionControls: controls.value } : {}),
 			})
 			let shuttingDown = false
 			const shutdown = (): void => {

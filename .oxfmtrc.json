@@ -7,5 +7,11 @@
 	"singleQuote": true,
 	"trailingComma": "all",
 	"sortPackageJson": true,
-	"ignorePatterns": [".claude/**", "dist/**", "node_modules/**"]
+	"ignorePatterns": [
+		".claude/**",
+		"dist/**",
+		"generated/**",
+		"node_modules/**",
+		"src/codex/app-server/model-catalog.json"
+	]
 }

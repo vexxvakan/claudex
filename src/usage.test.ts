@@ -17,7 +17,7 @@ describe('usage cost accounting', () => {
 	})
 
 	test('uses standard rates at the long-context threshold', () => {
-		const pricing = gatewayModel('claude-gpt-5.6-luna-1m[1m]')?.pricing
+		const pricing = gatewayModel('claude-gpt-5.6-luna')?.pricing
 		expect(pricing).toBeDefined()
 		if (pricing === undefined) return
 		expect(
@@ -32,14 +32,14 @@ describe('usage cost accounting', () => {
 		const usage = new UsageAccumulator('2026-07-18T00:00:00.000Z')
 		expect(
 			usage.record(
-				'claude-gpt-5.6-luna-1m[1m]',
+				'claude-gpt-5.6-luna',
 				{ cachedInputTokens: 80_000, inputTokens: 100_000, outputTokens: 1_000 },
 				'2026-07-18T00:01:00.000Z',
 			),
 		).toEqual({
 			estimated_cost_usd: 0.034,
 			long_context_pricing: false,
-			model: 'claude-gpt-5.6-luna-1m',
+			model: 'claude-gpt-5.6-luna',
 		})
 		expect(
 			usage.record(
@@ -61,7 +61,7 @@ describe('usage cost accounting', () => {
 					cache_read_input_tokens: 80_000,
 					estimated_cost_usd: 0.034,
 					input_tokens: 20_000,
-					model: 'claude-gpt-5.6-luna-1m',
+					model: 'claude-gpt-5.6-luna',
 					output_tokens: 1_000,
 					total_input_tokens: 100_000,
 					turns: 1,

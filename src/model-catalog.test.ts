@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
 	gatewayModel,
+	gatewayModelForContext,
 	gatewayModels,
 	longAutoCompactTokenLimit,
 	longContextWindow,
@@ -15,49 +16,36 @@ import {
 } from './model-catalog.ts'
 
 describe('gateway model catalog', () => {
-	test('lists standard and long-context GPT-5.6 picker entries', () => {
+	test('lists exactly three standard GPT-5.6 picker entries', () => {
 		expect(gatewayModels.map((model) => model.upstreamId)).toEqual([
 			'gpt-5.6-sol',
-			'gpt-5.6-sol',
 			'gpt-5.6-terra',
-			'gpt-5.6-terra',
-			'gpt-5.6-luna',
 			'gpt-5.6-luna',
 		])
-		expect(
-			gatewayModels.filter((model) => model.contextWindow === standardContextWindow),
-		).toHaveLength(3)
-		expect(gatewayModels.filter((model) => model.contextWindow === 1_050_000)).toHaveLength(3)
-		for (const model of gatewayModels.filter((entry) => entry.contextWindow === 1_050_000)) {
+		expect(gatewayModels).toHaveLength(3)
+		for (const model of gatewayModels) {
 			expect(model.id.startsWith('claude-gpt-')).toBe(true)
 			expect(model.id.startsWith('anthropic-')).toBe(false)
+			expect(model.id.endsWith('-1m')).toBe(false)
 			expect(model.displayName).toContain('GPT 5.6')
-			expect(model.displayName).toContain('[1M]')
-			expect(model.description).toContain('1.05M context')
-			expect(model.description).toContain('272K')
-			expect(model.contextWindow).toBe(1_050_000)
-			expect(model.maxOutputTokens).toBe(128_000)
-		}
-		for (const model of gatewayModels.filter(
-			(entry) => entry.contextWindow === standardContextWindow,
-		)) {
 			expect(model.displayName).not.toContain('[1M]')
 			expect(model.description).toContain('272K')
+			expect(model.contextWindow).toBe(standardContextWindow)
+			expect(model.autoCompactTokenLimit).toBe(standardAutoCompactTokenLimit)
 			expect(model.maxOutputTokens).toBe(128_000)
 		}
 	})
 
-	test('resolves only canonical picker aliases to upstream model ids', () => {
-		expect(resolveModel('claude-gpt-5.6-sol-1m[1m]')).toBe('gpt-5.6-sol')
-		expect(resolveModel('claude-gpt-5.6-sol-1m')).toBe('gpt-5.6-sol')
-		expect(resolveModel('claude-gpt-5.6-luna[1m]')).toBe('gpt-5.6-luna')
+	test('resolves only exact canonical picker ids to upstream model ids', () => {
 		expect(resolveModel('claude-gpt-5.6-luna')).toBe('gpt-5.6-luna')
+		expect(resolveModel('claude-gpt-5.6-luna-1m')).toBe('claude-gpt-5.6-luna-1m')
+		expect(resolveModel('claude-gpt-5.6-luna[1m]')).toBe('claude-gpt-5.6-luna[1m]')
 		expect(resolveModel('unknown-model')).toBe('unknown-model')
-		expect(resolveModel('unknown-model[1m]')).toBe('unknown-model')
+		expect(gatewayModel('claude-gpt-5.6-luna-1m')).toBeUndefined()
 		expect(withoutContextSuffix('claude-opus-4-8[1m]')).toBe('claude-opus-4-8')
 	})
 
-	test('keeps standard and 1M picker identities distinct', () => {
+	test('selects runtime context profiles without changing the public identity', () => {
 		expect(gatewayModel('claude-gpt-5.6-terra')).toEqual(
 			expect.objectContaining({
 				autoCompactTokenLimit: standardAutoCompactTokenLimit,
@@ -67,18 +55,16 @@ describe('gateway model catalog', () => {
 				upstreamId: 'gpt-5.6-terra',
 			}),
 		)
-		expect(gatewayModel('claude-gpt-5.6-terra-1m')).toEqual(
+		expect(gatewayModelForContext('claude-gpt-5.6-terra', 'long')).toEqual(
 			expect.objectContaining({
 				autoCompactTokenLimit: longAutoCompactTokenLimit,
 				contextWindow: longContextWindow,
-				id: 'claude-gpt-5.6-terra-1m',
+				id: 'claude-gpt-5.6-terra',
 				maxOutputTokens,
 				upstreamId: 'gpt-5.6-terra',
 			}),
 		)
-		expect(gatewayModel('claude-gpt-5.6-terra-1m[1m]')).toBe(
-			gatewayModel('claude-gpt-5.6-terra-1m'),
-		)
+		expect(gatewayModelForContext('claude-gpt-5.6-terra-1m', 'standard')).toBeUndefined()
 	})
 
 	test('patches every GPT-5.6 maximum without changing other model metadata', () => {
@@ -127,7 +113,7 @@ describe('gateway model catalog', () => {
 			longContextThreshold: 272_000,
 			outputUsdPerMillion: 30,
 		})
-		expect(gatewayModel('claude-gpt-5.6-terra-1m')?.pricing.inputUsdPerMillion).toBe(2.5)
+		expect(gatewayModel('claude-gpt-5.6-terra')?.pricing.inputUsdPerMillion).toBe(2.5)
 		expect(gatewayModel('claude-gpt-5.6-luna')?.pricing.outputUsdPerMillion).toBe(6)
 		expect(gatewayModels.every((model) => !model.description.includes('$'))).toBe(true)
 	})

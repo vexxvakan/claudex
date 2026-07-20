@@ -5,6 +5,6 @@ exact = true
 frozenLockfile = true
 
 [test]
-root = "src"
+root = "."
 timeout = 10000
 retry = 0

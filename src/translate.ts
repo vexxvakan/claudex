@@ -3,6 +3,7 @@ import type OpenAI from 'openai'
 
 import { resolveModel } from './model-catalog.ts'
 import { type Result, fail, ok } from './shared/result.ts'
+import { isRecord } from './shared/value.ts'
 
 const SIGNATURE_PREFIX = 'claudex:v1:'
 const DISCARDED_SIGNATURE = 'claudex:discarded:v1'
@@ -196,6 +197,17 @@ function messageItems(
 	}
 	for (const [index, block] of message.content.entries()) {
 		const blockPath = `${path}.content[${index}]`
+		const rawBlock: unknown = block
+		if (isRecord(rawBlock) && rawBlock.type === 'compaction') {
+			if (message.role !== 'assistant') {
+				return unsupported(`${blockPath}.type`, 'user compaction history')
+			}
+			flush()
+			if (typeof rawBlock.encrypted_content === 'string') {
+				items.push({ encrypted_content: rawBlock.encrypted_content, type: 'compaction' })
+			}
+			continue
+		}
 		switch (block.type) {
 			case 'text':
 				if (block.citations !== undefined && block.citations !== null) {

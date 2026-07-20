@@ -6,6 +6,8 @@ import {
 	isClaudeCodeTitlePrompt,
 	prepareClaudeCodeEnvelope,
 } from './claude-code.ts'
+import { standardAutoCompactTokenLimit } from '../../model-catalog.ts'
+import { roughInputTokenEstimate } from '../../token-count.ts'
 
 const TITLE_PROMPT = `<session>
 user: explain the cache
@@ -134,4 +136,121 @@ test('does not inspect reminders without a Claude Code session id', () => {
 	const prepared = prepareClaudeCodeEnvelope(request, undefined)
 	expect(prepared.messages).toBe(request.messages)
 	expect(prepared.reminders).toEqual([])
+})
+
+test('bounds Claude Code manual compact history without changing the request', () => {
+	const generatedSkill = `Base directory for this skill: /tmp/skill\n${'skill reference '.repeat(150_000)}`
+	const toolOutput = 'tool output '.repeat(150_000)
+	const compactPrompt = [
+		{ text: '<command-name>/compact</command-name>', type: 'text' as const },
+		{
+			text: 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour entire response must contain an <summary> block.',
+			type: 'text' as const,
+		},
+	]
+	const request: Anthropic.MessageCreateParams = {
+		...baseRequest,
+		messages: [
+			{ content: `Keep this user request. ${'user context '.repeat(100_000)}`, role: 'user' },
+			{
+				content: [{ id: 'call-1', input: {}, name: 'Skill', type: 'tool_use' }],
+				role: 'assistant',
+			},
+			{
+				content: [
+					{ content: toolOutput, tool_use_id: 'call-1', type: 'tool_result' },
+					{ text: generatedSkill, type: 'text' },
+				],
+				role: 'user',
+			},
+			{ content: compactPrompt, role: 'user' },
+		],
+		tools: [
+			{
+				input_schema: { properties: {}, type: 'object' },
+				name: 'Read',
+			},
+		],
+	}
+	const original = structuredClone(request)
+	const prepared = prepareClaudeCodeEnvelope(request, 'session-1')
+
+	expect(prepared.manualCompaction).toEqual(expect.objectContaining({ omittedItemCount: 2 }))
+	expect(prepared.manualCompaction?.estimatedInputTokensAfter).toBeLessThanOrEqual(
+		standardAutoCompactTokenLimit,
+	)
+	expect(prepared.manualCompaction?.estimatedInputTokensBefore).toBeGreaterThan(
+		standardAutoCompactTokenLimit,
+	)
+	expect(JSON.stringify(prepared.messages)).toContain('Keep this user request.')
+	expect(JSON.stringify(prepared.messages)).not.toContain('skill reference skill reference')
+	expect(JSON.stringify(prepared.messages)).not.toContain('tool output tool output')
+	expect(
+		roughInputTokenEstimate({ ...request, messages: prepared.messages, tools: [] }).inputTokens,
+	).toBeLessThanOrEqual(standardAutoCompactTokenLimit)
+	expect(request).toEqual(original)
+})
+
+test('classifies Codex manual compact without pruning its history', () => {
+	const largeToolResult = 'tool output '.repeat(150_000)
+	const request: Anthropic.MessageCreateParams = {
+		...baseRequest,
+		messages: [
+			{
+				content: [{ content: largeToolResult, tool_use_id: 'call-1', type: 'tool_result' }],
+				role: 'user',
+			},
+			{
+				content: [
+					{ text: '<command-name>/compact</command-name>', type: 'text' },
+					{
+						text: 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. Return an <summary> block.',
+						type: 'text',
+					},
+				],
+				role: 'user',
+			},
+		],
+	}
+	const prepared = prepareClaudeCodeEnvelope(request, 'session-1', 'codex')
+	expect(prepared.manualCompaction).toEqual(
+		expect.objectContaining({ mode: 'codex', omittedItemCount: 0 }),
+	)
+	expect(prepared.messages).toBe(request.messages)
+	expect(JSON.stringify(prepared.messages)).toContain('tool output tool output')
+})
+
+test('does not classify an unstructured compact mention or requests without a session id', () => {
+	const messages: Anthropic.MessageCreateParams['messages'] = [
+		{
+			content: [
+				{ text: '<command-name>/compact</command-name>', type: 'text' },
+				{ text: 'Please discuss this command without running it.', type: 'text' },
+			],
+			role: 'user',
+		},
+	]
+	const request = { ...baseRequest, messages }
+
+	expect(prepareClaudeCodeEnvelope(request, 'session-1').manualCompaction).toBeUndefined()
+	expect(
+		prepareClaudeCodeEnvelope(
+			{
+				...request,
+				messages: [
+					{
+						content: [
+							{ text: '<command-name>/compact</command-name>', type: 'text' },
+							{
+								text: 'CRITICAL: Respond with TEXT ONLY. Include <summary>.',
+								type: 'text',
+							},
+						],
+						role: 'user',
+					},
+				],
+			},
+			undefined,
+		).manualCompaction,
+	).toBeUndefined()
 })

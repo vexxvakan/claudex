@@ -52,34 +52,17 @@ function modelPricing(
 	}
 }
 
-export const gatewayModels: readonly GatewayModel[] = modelTiers.flatMap(
-	({ cachedInput, input, name, output, slug }) => {
-		const id = `claude-gpt-5.6-${slug}`
-		const upstreamId = `gpt-5.6-${slug}`
-		const pricing = modelPricing(cachedInput, input, output)
-		return [
-			{
-				autoCompactTokenLimit: standardAutoCompactTokenLimit,
-				contextWindow: standardContextWindow,
-				description: 'Codex-standard 272K input context.',
-				displayName: `GPT 5.6 ${name}`,
-				id,
-				maxOutputTokens,
-				pricing,
-				upstreamId,
-			},
-			{
-				autoCompactTokenLimit: longAutoCompactTokenLimit,
-				contextWindow: longContextWindow,
-				description: '1.05M context with long-context rates above 272K input tokens.',
-				displayName: `GPT 5.6 ${name} [1M]`,
-				id: `${id}-1m`,
-				maxOutputTokens,
-				pricing,
-				upstreamId,
-			},
-		]
-	},
+export const gatewayModels: readonly GatewayModel[] = modelTiers.map(
+	({ cachedInput, input, name, output, slug }) => ({
+		autoCompactTokenLimit: standardAutoCompactTokenLimit,
+		contextWindow: standardContextWindow,
+		description: 'Codex-standard 272K input context.',
+		displayName: `GPT 5.6 ${name}`,
+		id: `claude-gpt-5.6-${slug}`,
+		maxOutputTokens,
+		pricing: modelPricing(cachedInput, input, output),
+		upstreamId: `gpt-5.6-${slug}`,
+	}),
 )
 
 const oneMillionContextSuffix = '[1m]'
@@ -95,8 +78,25 @@ for (const model of gatewayModels) {
 	modelsById.set(withoutContextSuffix(model.id), model)
 }
 
+function withContext(
+	model: GatewayModel,
+	contextWindow: Exclude<ContextWindowMode, 'auto'>,
+): GatewayModel {
+	return contextWindow === 'long'
+		? {
+				...model,
+				autoCompactTokenLimit: longAutoCompactTokenLimit,
+				contextWindow: longContextWindow,
+			}
+		: {
+				...model,
+				autoCompactTokenLimit: standardAutoCompactTokenLimit,
+				contextWindow: standardContextWindow,
+			}
+}
+
 export function gatewayModel(model: string): GatewayModel | undefined {
-	return modelsById.get(withoutContextSuffix(model))
+	return modelsById.get(model)
 }
 
 export function gatewayModelForContext(
@@ -105,16 +105,11 @@ export function gatewayModelForContext(
 ): GatewayModel | undefined {
 	const selected = gatewayModel(model)
 	if (selected === undefined || contextWindow === 'auto') return selected
-	const target = contextWindow === 'long' ? longContextWindow : standardContextWindow
-	return gatewayModels.find(
-		(candidate) =>
-			candidate.upstreamId === selected.upstreamId && candidate.contextWindow === target,
-	)
+	return withContext(selected, contextWindow)
 }
 
 export function resolveModel(model: string): string {
-	const normalizedModel = withoutContextSuffix(model)
-	return modelsById.get(normalizedModel)?.upstreamId ?? normalizedModel
+	return gatewayModel(model)?.upstreamId ?? model
 }
 
 export function patchModelCatalog(value: unknown): Result<Readonly<Record<string, unknown>>> {

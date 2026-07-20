@@ -4,11 +4,19 @@ import type { ClaudeToolUse } from '../../dynamic-tools.ts'
 import { encodeDiscardedReasoning } from '../../translate.ts'
 import type { UsageTokens } from '../../usage.ts'
 
+export interface CompactionBlock {
+	readonly content: string
+	readonly encrypted_content: string | null
+	readonly type: 'compaction'
+}
+
 export interface MessageStream {
 	readonly assistantValue: () => {
-		readonly content: readonly Anthropic.ContentBlock[]
+		readonly content: readonly (Anthropic.ContentBlock | CompactionBlock)[]
 		readonly role: string
 	}
+	readonly cancel: () => void
+	readonly compaction: (encryptedContent: string | null) => void
 	readonly completed: Promise<Anthropic.Message>
 	readonly error: (message: string) => boolean
 	readonly finish: (stopReason: Anthropic.Message['stop_reason']) => void
@@ -33,7 +41,7 @@ const emit = (
 }
 
 export const createMessageStream = (model: string, onCancel: () => void): MessageStream => {
-	const blocks: Anthropic.ContentBlock[] = []
+	const blocks: (Anthropic.ContentBlock | CompactionBlock)[] = []
 	const messageId = `msg_${crypto.randomUUID().replaceAll('-', '')}`
 	let activeIndex: number | undefined
 	let activeType: 'text' | 'thinking' | undefined
@@ -52,12 +60,23 @@ export const createMessageStream = (model: string, onCancel: () => void): Messag
 	// Streaming callers do not await completion, but non-streaming callers still need its rejection.
 	void completed.catch(() => undefined)
 
+	const cancel = (closeBody = true): void => {
+		if (closed) return
+		closed = true
+		onCancel()
+		reject(new Error('Codex turn cancelled'))
+		if (closeBody) {
+			try {
+				controller.close()
+			} catch {
+				// The response consumer may already be closing the body.
+			}
+		}
+	}
+
 	const response = new Response(
 		new ReadableStream<Uint8Array>({
-			cancel: () => {
-				if (!closed) onCancel()
-				closed = true
-			},
+			cancel: () => cancel(false),
 			start: (started) => {
 				controller = started
 				emit(controller, 'message_start', {
@@ -139,6 +158,29 @@ export const createMessageStream = (model: string, onCancel: () => void): Messag
 		if (!closed && activeType === 'text') stopActive()
 	}
 
+	const compaction = (encryptedContent: string | null): void => {
+		if (closed) return
+		stopActive()
+		const index = blocks.length
+		const content = 'Earlier conversation context was compacted by Codex.'
+		blocks.push({ content, encrypted_content: encryptedContent, type: 'compaction' })
+		emit(controller, 'content_block_start', {
+			content_block: { content: null, encrypted_content: null, type: 'compaction' },
+			index,
+			type: 'content_block_start',
+		})
+		emit(controller, 'content_block_delta', {
+			delta: {
+				content,
+				encrypted_content: encryptedContent,
+				type: 'compaction_delta',
+			},
+			index,
+			type: 'content_block_delta',
+		})
+		emit(controller, 'content_block_stop', { index, type: 'content_block_stop' })
+	}
+
 	const thinking = (delta: string): void => {
 		if (closed || delta.length === 0) return
 		if (activeType !== undefined && activeType !== 'thinking') stopActive()
@@ -207,7 +249,7 @@ export const createMessageStream = (model: string, onCancel: () => void): Messag
 				server_tool_use: null,
 				service_tier: null,
 			},
-		})
+		} as Anthropic.Message)
 	}
 
 	const tools = (toolUses: readonly ClaudeToolUse[]): void => {
@@ -243,13 +285,15 @@ export const createMessageStream = (model: string, onCancel: () => void): Messag
 	}
 
 	const assistantValue = (): {
-		readonly content: readonly Anthropic.ContentBlock[]
+		readonly content: readonly (Anthropic.ContentBlock | CompactionBlock)[]
 		readonly role: string
 	} => ({ content: blocks, role: 'assistant' })
 	const usage = (): UsageTokens => usageValue
 
 	return {
 		assistantValue,
+		cancel,
+		compaction,
 		completed,
 		error,
 		finish,

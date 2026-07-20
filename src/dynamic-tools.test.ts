@@ -43,14 +43,17 @@ test('registers client tools plus the structured parallel aggregate', () => {
 		'claude_tool',
 		PARALLEL_TOOL_NAME,
 	])
-	expect(
-		toolInstructions({
-			clientToolSearch: false,
-			codexWebSearchDisabled: false,
-			codexWebSearchEnabled: false,
-			deferredToolsAvailable: false,
-		}),
-	).toContain('exactly once')
+	const instructions = toolInstructions({
+		clientToolSearch: false,
+		codexWebSearchDisabled: false,
+		codexWebSearchEnabled: false,
+		deferredToolsAvailable: false,
+	})
+	expect(instructions).toContain('exactly once')
+	expect(instructions).toContain('Pipe output through head, tail, or grep to reduce result size.')
+	expect(instructions).toContain(
+		'Use offset and limit parameters to read only the sections you need.',
+	)
 	for (const [call, reason] of [
 		[
 			{

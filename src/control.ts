@@ -5,14 +5,19 @@ import {
 	standardAutoCompactTokenLimit,
 	standardContextWindow,
 } from './model-catalog.ts'
+import { writePrivateJson } from './runtime/private-file.ts'
 import { type Result, fail, ok } from './shared/result.ts'
-import { isRecord } from './shared/value.ts'
+import { isRecord, nonEmpty } from './shared/value.ts'
 
 const MAX_SESSIONS = 256
 const CONFIRMATION_WINDOW_MS = 5 * 60 * 1_000
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
+const SCHEMA_VERSION = 2
+
+export type CompactionMode = 'claude' | 'codex'
 
 export interface SessionControls {
+	readonly compaction: CompactionMode
 	readonly contextWindow: ContextWindowMode
 	readonly fast: boolean
 }
@@ -32,7 +37,19 @@ interface StoredSession {
 	readonly settings: SessionControls
 }
 
-const defaults: SessionControls = { contextWindow: 'auto', fast: false }
+interface SessionControlFile {
+	readonly sessions: readonly {
+		readonly sessionId: string
+		readonly settings: SessionControls
+	}[]
+	readonly version: number
+}
+
+interface SessionControlStoreOptions {
+	readonly path?: string
+}
+
+const defaults: SessionControls = { compaction: 'claude', contextWindow: 'auto', fast: false }
 
 export function isSessionId(value: string | undefined): value is string {
 	return value !== undefined && SESSION_ID.test(value)
@@ -48,6 +65,18 @@ function contextName(mode: Exclude<ContextWindowMode, 'auto'>): string {
 
 export class SessionControlStore {
 	readonly #sessions = new Map<string, StoredSession>()
+	readonly #path: string | undefined
+	#saving: Promise<Result<void>> = Promise.resolve(ok(undefined))
+
+	constructor(
+		path?: string,
+		sessions: readonly { readonly sessionId: string; readonly settings: SessionControls }[] = [],
+	) {
+		this.#path = path
+		for (const session of sessions.slice(-MAX_SESSIONS)) {
+			this.#sessions.set(session.sessionId, { settings: session.settings })
+		}
+	}
 
 	settings(sessionId: string | undefined): SessionControls {
 		if (!isSessionId(sessionId)) return defaults
@@ -75,9 +104,36 @@ export class SessionControlStore {
 				return this.#fast(sessionId, argument)
 			case 'contextwindow':
 				return this.#contextWindow(sessionId, argument)
+			case 'compaction':
+				return this.#compaction(sessionId, argument)
 			default:
-				return fail('command must be fast, contextwindow, or session_end', 400)
+				return fail('command must be compaction, fast, contextwindow, or session_end', 400)
 		}
+	}
+
+	#compaction(sessionId: string, argument: string): Result<SessionControlResult> {
+		const current = this.settings(sessionId)
+		if (argument === '') {
+			return ok({ message: `Compaction mode is ${current.compaction}.`, settings: current })
+		}
+		if (argument !== 'claude' && argument !== 'codex') {
+			return fail(`Usage: ${command('compaction')} [claude|codex]`, 400)
+		}
+		if (current.compaction === argument) {
+			return ok({
+				message: `Compaction mode is already ${argument}.`,
+				settings: current,
+			})
+		}
+		const settings: SessionControls = { ...current, compaction: argument }
+		this.#set(sessionId, { settings })
+		return ok({
+			message:
+				argument === 'codex'
+					? 'Compaction mode set to codex. The next built-in /compact will use Codex app-server compaction.'
+					: 'Compaction mode set to claude. The next built-in /compact will use Claude Code summary compaction.',
+			settings,
+		})
 	}
 
 	#fast(sessionId: string, argument: string): Result<SessionControlResult> {
@@ -121,7 +177,7 @@ export class SessionControlStore {
 		return this.#confirm(
 			sessionId,
 			`context:${mode}`,
-			`Switch to ${contextName(mode)} context? Claudex will start a new Codex thread with the full current history. This selects ${details}.${downgrade} Fast mode will not change. Run ${command('contextwindow')} ${argument} again within 5 minutes to confirm.`,
+			`Switch to ${contextName(mode)} context? Claudex will start a new Codex thread with the full current history. This selects ${details}.${downgrade} Fast mode will not change. Repeat exactly within 5 minutes to confirm: ${command('contextwindow')} ${argument}`,
 			settings,
 			`Context set to ${contextName(mode)}. A new Codex thread will receive the full current history on the next independent turn. Fast mode unchanged.`,
 		)
@@ -155,5 +211,95 @@ export class SessionControlStore {
 			if (typeof oldest !== 'string') return
 			this.#sessions.delete(oldest)
 		}
+	}
+
+	save(): Promise<Result<void>> {
+		const path = this.#path
+		if (path === undefined) return Promise.resolve(ok(undefined))
+		const file: SessionControlFile = {
+			sessions: [...this.#sessions].map(([sessionId, stored]) => ({
+				sessionId,
+				settings: stored.settings,
+			})),
+			version: SCHEMA_VERSION,
+		}
+		this.#saving = this.#saving.then(() =>
+			writePrivateJson(path, file, {
+				createDirectory: true,
+				error: 'Unable to persist Claudex session controls',
+			}),
+		)
+		return this.#saving
+	}
+}
+
+const validSettings = (value: unknown): value is SessionControls =>
+	isRecord(value) &&
+	(value.compaction === 'claude' || value.compaction === 'codex') &&
+	typeof value.fast === 'boolean' &&
+	(value.contextWindow === 'auto' ||
+		value.contextWindow === 'standard' ||
+		value.contextWindow === 'long')
+
+const validLegacySettings = (value: unknown): value is Omit<SessionControls, 'compaction'> =>
+	isRecord(value) &&
+	typeof value.fast === 'boolean' &&
+	(value.contextWindow === 'auto' ||
+		value.contextWindow === 'standard' ||
+		value.contextWindow === 'long')
+
+const parseSessionControls = (value: unknown): Result<SessionControlFile['sessions']> => {
+	if (
+		isRecord(value) &&
+		value.version === 1 &&
+		Array.isArray(value.sessions) &&
+		value.sessions.every(
+			(session) =>
+				isRecord(session) &&
+				typeof session.sessionId === 'string' &&
+				isSessionId(session.sessionId) &&
+				validLegacySettings(session.settings),
+		)
+	) {
+		return ok(
+			value.sessions.map((session) => {
+				const stored = session as {
+					readonly sessionId: string
+					readonly settings: Omit<SessionControls, 'compaction'>
+				}
+				return {
+					sessionId: stored.sessionId,
+					settings: { ...stored.settings, compaction: 'claude' as const },
+				}
+			}),
+		)
+	}
+	if (
+		!isRecord(value) ||
+		value.version !== SCHEMA_VERSION ||
+		!Array.isArray(value.sessions) ||
+		!value.sessions.every(
+			(session) =>
+				isRecord(session) &&
+				typeof session.sessionId === 'string' &&
+				isSessionId(session.sessionId) &&
+				validSettings(session.settings),
+		)
+	) {
+		return fail('Claudex session control state is invalid', 500)
+	}
+	return ok(value.sessions as SessionControlFile['sessions'])
+}
+
+export async function openSessionControlStore(
+	options: SessionControlStoreOptions = {},
+): Promise<Result<SessionControlStore>> {
+	const path = options.path ?? `${nonEmpty(Bun.env.HOME) ?? '/root'}/.claudex/session-controls.json`
+	if (!(await Bun.file(path).exists())) return ok(new SessionControlStore(path))
+	try {
+		const parsed = parseSessionControls(await Bun.file(path).json())
+		return parsed.ok ? ok(new SessionControlStore(path, parsed.value)) : parsed
+	} catch (error) {
+		return fail('Unable to load Claudex session controls', 500, error)
 	}
 }

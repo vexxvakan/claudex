@@ -199,14 +199,14 @@ describe('Anthropic request translation', () => {
 		expect(translated.model).toBe('gpt-5.6-sol')
 	})
 
-	test('strips Claude Code long-context suffixes before upstream requests', () => {
+	test('does not alias removed long-context model ids', () => {
 		const translated = translate({
 			max_tokens: 128,
-			messages: [{ content: 'Use the long context model.', role: 'user' }],
-			model: 'claude-gpt-5.6-luna-1m[1m]',
+			messages: [{ content: 'Use the removed model id.', role: 'user' }],
+			model: 'claude-gpt-5.6-luna-1m',
 		})
 
-		expect(translated.model).toBe('gpt-5.6-luna')
+		expect(translated.model).toBe('claude-gpt-5.6-luna-1m')
 	})
 
 	test('accepts common image input and rejects unsupported content blocks', () => {
@@ -323,6 +323,31 @@ describe('Anthropic request translation', () => {
 		expect(translated.input[1]).toMatchObject({
 			role: 'assistant',
 			type: 'message',
+		})
+	})
+
+	test('round-trips native compaction blocks as opaque Responses history items', () => {
+		const translated = translate({
+			max_tokens: 128,
+			messages: [
+				{
+					content: [
+						{
+							content: 'Earlier conversation context was compacted by Codex.',
+							encrypted_content: 'opaque-codex-compaction',
+							type: 'compaction',
+						},
+					],
+					role: 'assistant',
+				},
+				{ content: 'Continue.', role: 'user' },
+			],
+			model: 'claude-gpt-5.6-luna',
+		})
+
+		expect(translated.input[0]).toEqual({
+			encrypted_content: 'opaque-codex-compaction',
+			type: 'compaction',
 		})
 	})
 

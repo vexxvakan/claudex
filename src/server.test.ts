@@ -55,9 +55,15 @@ test('summarizes tool routing capabilities without logging tool definitions', ()
 	})
 })
 
-test('advertises standard and selectable 1M model limits', () => {
+test('advertises exactly the three canonical GPT models', () => {
 	const result = modelList() as {
 		data: {
+			capabilities: {
+				context_management: {
+					compact_20260112: { supported: boolean }
+					supported: boolean
+				}
+			}
 			id: string
 			max_input_tokens: number
 			max_tokens: number
@@ -66,20 +72,20 @@ test('advertises standard and selectable 1M model limits', () => {
 		has_more: boolean
 	}
 	expect(result.has_more).toBe(false)
-	expect(result.data).toHaveLength(6)
+	expect(result.data).toHaveLength(3)
 	expect(result.data.every((model) => model.id.startsWith('claude-gpt-'))).toBe(true)
 	expect(result.data.some((model) => model.id.startsWith('anthropic-'))).toBe(false)
-	expect(result.data.some((model) => model.id.endsWith('-1m'))).toBe(true)
+	expect(result.data.some((model) => model.id.endsWith('-1m'))).toBe(false)
 	expect(result.data.some((model) => model.id.includes('[1m]'))).toBe(false)
+	expect(
+		result.data.every(
+			(model) =>
+				model.capabilities.context_management.supported &&
+				model.capabilities.context_management.compact_20260112.supported,
+		),
+	).toBe(true)
 	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna')).toEqual(
 		expect.objectContaining({ max_input_tokens: 272_000, max_tokens: 128_000, type: 'model' }),
-	)
-	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna-1m')).toEqual(
-		expect.objectContaining({
-			max_input_tokens: 1_050_000,
-			max_tokens: 128_000,
-			type: 'model',
-		}),
 	)
 })
 
@@ -203,7 +209,7 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 		expect(await fastWarning.json()).toEqual(
 			expect.objectContaining({
 				message: expect.stringContaining('Run /claudex:fast again'),
-				settings: { contextWindow: 'auto', fast: false },
+				settings: { compaction: 'claude', contextWindow: 'auto', fast: false },
 			}),
 		)
 		const fast = await request('/v1/claudex/session-control', {
@@ -214,7 +220,7 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 		expect(fast.status).toBe(200)
 		expect(await fast.json()).toEqual(
 			expect.objectContaining({
-				settings: { contextWindow: 'auto', fast: true },
+				settings: { compaction: 'claude', contextWindow: 'auto', fast: true },
 			}),
 		)
 		const contextWarning = await request('/v1/claudex/session-control', {
@@ -226,7 +232,7 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 		expect(await contextWarning.json()).toEqual(
 			expect.objectContaining({
 				message: expect.stringContaining('compacts at 244,800'),
-				settings: { contextWindow: 'auto', fast: true },
+				settings: { compaction: 'claude', contextWindow: 'auto', fast: true },
 			}),
 		)
 		const context = await request('/v1/claudex/session-control', {
@@ -238,7 +244,19 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 		expect(await context.json()).toEqual(
 			expect.objectContaining({
 				message: expect.stringContaining('Context set to 252K'),
-				settings: { contextWindow: 'standard', fast: true },
+				settings: { compaction: 'claude', contextWindow: 'standard', fast: true },
+			}),
+		)
+		const compaction = await request('/v1/claudex/session-control', {
+			argument: 'codex',
+			command: 'compaction',
+			session_id: sessionId,
+		})
+		expect(compaction.status).toBe(200)
+		expect(await compaction.json()).toEqual(
+			expect.objectContaining({
+				message: expect.stringContaining('next built-in /compact'),
+				settings: { compaction: 'codex', contextWindow: 'standard', fast: true },
 			}),
 		)
 		const message = await request(
@@ -251,7 +269,16 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 			{ 'x-claude-code-session-id': sessionId },
 		)
 		expect(message.status).toBe(200)
-		expect(turns).toEqual([{ contextWindow: 'standard', fast: true, sessionId }])
+		expect(turns).toHaveLength(1)
+		expect(turns[0]).toEqual(
+			expect.objectContaining({
+				compaction: 'codex',
+				contextWindow: 'standard',
+				fast: true,
+				sessionId,
+			}),
+		)
+		expect((turns[0] as { readonly signal?: AbortSignal }).signal).toBeInstanceOf(AbortSignal)
 	} finally {
 		await server.stop(true)
 	}

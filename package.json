@@ -6,11 +6,15 @@
 	"type": "module",
 	"scripts": {
 		"build": "bun run check && bun run scripts/build.ts",
-		"check": "tsc --noEmit",
+		"check": "tsc --noEmit && bun run check:app-server",
+		"check:app-server": "bun run scripts/generate-app-server.ts --check",
 		"dev": "bun run src/main.ts",
 		"fmt": "oxfmt .",
 		"fmt:check": "oxfmt --check .",
+		"generate:app-server": "bun run scripts/generate-app-server.ts",
+		"generate:app-server:bindings": "bun run scripts/generate-app-server.ts --bindings-only",
 		"lint": "oxlint src plugin",
+		"prepare": "bun run generate:app-server:bindings",
 		"start": "bun run src/main.ts",
 		"test": "bun test"
 	},

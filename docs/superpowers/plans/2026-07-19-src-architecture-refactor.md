@@ -156,18 +156,33 @@ Run Tasks 5A–5C concurrently from the integrated Task 4 commit. Each agent own
 **Exclusive files:**
 
 - `src/app-server.ts`, `src/app-server.test.ts`
-- New: `src/codex/app-server/client.ts`, `executable.ts`, `diagnostics.ts`
+- `package.json`, `tsconfig.json`, and formatter/linter configuration
+- New ignored install output: `generated/app-server/**`
+- New committed catalog resources beside `src/codex/app-server/catalog.ts`
+- New generator: `scripts/generate-app-server.ts`
+- New: `src/codex/app-server/client.ts`, `connection.ts`, `process.ts`,
+  `executable.ts`, `catalog.ts`, `diagnostics.ts`, `config.ts`
 - New focused tests under `src/codex/app-server/*.test.ts`
 
 **Steps:**
 
-1. Split tests by executable discovery, diagnostics, and JSONL connection behavior; run the first new-path test to RED.
-2. Extract executable discovery and diagnostics before the connection client.
-3. Preserve process ownership, IDs, inbound requests, notifications, and pending rejection.
-4. Leave at most a temporary old-path facade for unchanged callers.
-5. Convert owned module-level declarations to arrows.
-6. Run `bun test src/codex/app-server/*.test.ts && bun run check`.
-7. Commit.
+1. Add generator write/check tests and split executable, diagnostics, and JSONL
+   connection behavior tests; run the first new-path test to RED.
+2. Generate the complete experimental TypeScript bindings from the exact installed
+   `@openai/codex` executable into ignored `generated/app-server/` during the root
+   `prepare` lifecycle, and wire byte-for-byte drift checking into `bun run check`.
+3. Extract executable discovery, process lifecycle, catalog handling, diagnostics,
+   and config projection before composing the connection client.
+4. Replace `Connection` with `createJsonlConnection()`, preserving process ownership,
+   IDs, sequential framing, inbound requests, notifications, and pending rejection.
+5. Type outbound requests and inbound discriminators from generated unions. Require
+   focused throwing decoders before request promises resolve; do not add a handwritten
+   method map, response registry, protocol adapter, or generated JSON Schema.
+6. Leave at most a temporary old-path facade for Task 6 callers, with no class-backed
+   facade surviving Task 6.
+7. Convert owned module-level declarations to arrows.
+8. Run `bun run check:app-server && bun test src/codex/app-server/*.test.ts && bun run check`.
+9. Commit.
 
 ### Task 5C: Codex translation, tools, and leaf utilities
 
@@ -197,6 +212,13 @@ Run Tasks 5A–5C concurrently from the integrated Task 4 commit. Each agent own
 
 ## Task 6: Split the Codex bridge and remove provider facades
 
+This task is mandatory in the same implementation as Task 5B. The old classes may
+exist only during intermediate, tested extraction steps. The task is not complete
+until `CodexBridge` and `Segment` have become `createCodexBridge()` and
+`createMessageStream()`, `Connection` is already gone, and all three class-backed
+facades have been deleted. Do not mechanically turn either bridge class into one
+oversized closure before its responsibilities have been extracted.
+
 **Files:**
 
 - Replace: `src/codex.ts`
@@ -208,13 +230,18 @@ Run Tasks 5A–5C concurrently from the integrated Task 4 commit. Each agent own
 **TDD steps:**
 
 1. Move one bridge behavior test to its intended file/import and observe the missing-module failure.
-2. Extract event normalization, history/replay decisions, then the SSE message stream.
-3. Reduce `bridge.ts` to high-level thread/message orchestration.
+2. Extract event normalization, history/replay decisions, then the SSE message stream
+   behind `createMessageStream()`.
+3. Replace `CodexBridge` with `createCodexBridge()` after those extractions, leaving
+   `bridge.ts` responsible only for high-level thread/message orchestration.
 4. Update bridge imports to the integrated app-server, translate, tools, lineage, models, and usage paths.
-5. Delete temporary facades and run the focused bridge/app-server/tool suites.
+5. Delete temporary facades and the old `Connection`, `CodexBridge`, and `Segment`
+   class declarations.
 6. Convert owned module-level declarations to arrows.
-7. Run `bun test src/codex/bridge src/codex/app-server src/codex/tools src/codex/translate && bun run check && bun run build`.
-8. Commit.
+7. Scan for those three class declarations and class-backed compatibility facades;
+   the result must be empty.
+8. Run `bun test src/codex/bridge src/codex/app-server src/codex/tools src/codex/translate && bun run check && bun run build`.
+9. Commit.
 
 **Review gate:** Reviewer adversarially checks replay boundaries, tool continuation, SSE terminal ordering, process lifecycle, and fixture purity.
 
@@ -288,6 +315,8 @@ git diff --check
 - Confirm no `index.ts` barrels.
 - Confirm dependency direction.
 - Confirm no prohibited module-level function declarations.
+- Confirm no custom `Connection`, `CodexBridge`, or `Segment` class declarations or
+  class-backed compatibility facades remain.
 - Compare test count before/after and ensure no characterization disappeared.
 - If `json-rpc-2.0` was adopted, document criterion-by-criterion evidence and net local-code deletion; otherwise confirm no dependency/lockfile residue.
 

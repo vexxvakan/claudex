@@ -32,7 +32,12 @@ established Codex thread is rejected with guidance.
 
 Claude Code's footer continues to show the route selected in `/model`; plugin hooks
 cannot rewrite that picker label. The Claudex confirmation reports the server-side
-context override actually used for subsequent Codex turns.
+context override actually used for subsequent Codex turns. The same limitation applies
+to `/context`: Claude Code's client-side `[1m]` model marker controls its denominator,
+while this command changes a session-scoped app-server profile without changing the
+model identity. After confirmation, the hook reports the exact `/model` command that
+synchronizes the meter. The marker is stripped before inference and does not create
+another Claudex model or gateway alias.
 
 The plugin expects Claude Code to have `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_AUTH_TOKEN` configured for a Claudex server bound to loopback. Its hook

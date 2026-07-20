@@ -37,6 +37,32 @@ test('streams thinking and text in order and resolves the Anthropic message', as
 	)
 })
 
+test('streams a native compaction block with opaque Codex context', async () => {
+	const stream = createMessageStream('claude-gpt-5.6-luna', () => undefined)
+	stream.compaction('opaque-codex-compaction')
+	stream.text('continued')
+	stream.finish('end_turn')
+
+	const [body, message] = await Promise.all([stream.response.text(), stream.completed])
+	expect(eventNames(body)).toEqual([
+		'message_start',
+		'content_block_start',
+		'content_block_delta',
+		'content_block_stop',
+		'content_block_start',
+		'content_block_delta',
+		'content_block_stop',
+		'message_delta',
+		'message_stop',
+	])
+	expect(body).toContain('"type":"compaction_delta"')
+	expect(message.content[0] as unknown).toEqual({
+		content: 'Earlier conversation context was compacted by Codex.',
+		encrypted_content: 'opaque-codex-compaction',
+		type: 'compaction',
+	})
+})
+
 test('cancels the active turn once when the response consumer disconnects', async () => {
 	let cancellations = 0
 	const stream = createMessageStream('claude-gpt-5.6-luna', () => {
