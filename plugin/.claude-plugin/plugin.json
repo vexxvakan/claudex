@@ -1,0 +1,12 @@
+{
+	"name": "claudex",
+	"displayName": "Claudex",
+	"version": "0.1.0",
+	"description": "Control Codex fast mode and context windows from Claude Code.",
+	"author": {
+		"name": "vexxvakan"
+	},
+	"homepage": "https://github.com/vexxvakan/claudex",
+	"repository": "https://github.com/vexxvakan/claudex",
+	"keywords": ["claudex", "codex", "fast-mode", "context-window"]
+}

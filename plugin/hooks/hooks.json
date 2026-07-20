@@ -1,0 +1,30 @@
+{
+	"hooks": {
+		"UserPromptExpansion": [
+			{
+				"matcher": "(^|:)(fast|contextwindow)$",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "bun",
+						"args": ["${CLAUDE_PLUGIN_ROOT}/bin/control.ts"],
+						"timeout": 10,
+						"statusMessage": "Updating Claudex session"
+					}
+				]
+			}
+		],
+		"SessionEnd": [
+			{
+				"hooks": [
+					{
+						"type": "command",
+						"command": "bun",
+						"args": ["${CLAUDE_PLUGIN_ROOT}/bin/control.ts"],
+						"timeout": 3
+					}
+				]
+			}
+		]
+	}
+}

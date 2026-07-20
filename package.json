@@ -10,7 +10,7 @@
 		"dev": "bun run src/main.ts",
 		"fmt": "oxfmt .",
 		"fmt:check": "oxfmt --check .",
-		"lint": "oxlint src",
+		"lint": "oxlint src plugin",
 		"start": "bun run src/main.ts",
 		"test": "bun test"
 	},

@@ -2,7 +2,7 @@
 
 > Keep Claude Code. Embrace Codex.
 
-Claudex is a small local bridge that lets **Claude Code** talk to **Codex** through
+Claudex is a small local bridge that lets **Claude Code** use your **ChatGPT / Codex subscription** through
 the Anthropic Messages API it already understands. Your prompts, tools, permissions,
 skills, and shell workflow stay where they are. Only the model endpoint changes.
 
@@ -116,7 +116,7 @@ Expected response:
 ### 4. Point Claude Code at Claudex once
 
 Claude Code can load these values from its settings, so you do not need to export
-three variables every time you open a terminal. The recommended personal setup is
+them every time you open a terminal. The recommended personal setup is
 `~/.claude/settings.json`, which applies to your Claude Code sessions across projects.
 
 Add this `env` object to that file. If the file already has settings, merge this object
@@ -127,7 +127,8 @@ into it instead of replacing the file:
 	"env": {
 		"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
 		"ANTHROPIC_AUTH_TOKEN": "local",
-		"ANTHROPIC_MODEL": "gpt-5.6-luna"
+		"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+		"ENABLE_TOOL_SEARCH": "true"
 	}
 }
 ```
@@ -150,19 +151,75 @@ Claude Code's [`settings.json` documentation](https://code.claude.com/docs/en/se
 covers the available user, project, and local scopes. After editing settings, use
 `/status` inside Claude Code to confirm the file was loaded.
 
-To try another gateway model, change only `ANTHROPIC_MODEL`:
+Open `/model` to select any built-in Claude model or one of the six Claudex routes.
+The unsuffixed GPT routes use Codex's standard 272K input context. Choose the
+corresponding `-1m` route when the task needs the selectable 1.05M context:
 
-| Gateway route        | Model id                         |
-| -------------------- | -------------------------------- |
-| Sol                  | `gpt-5.6-sol`                    |
-| Terra                | `gpt-5.6-terra`                  |
-| Luna                 | `gpt-5.6-luna`                   |
-| Long-context variant | Append `-1m[1m]` to the model id |
+| Gateway route | Model id                  |
+| ------------- | ------------------------- |
+| Sol           | `claude-gpt-5.6-sol`      |
+| Sol [1M]      | `claude-gpt-5.6-sol-1m`   |
+| Terra         | `claude-gpt-5.6-terra`    |
+| Terra [1M]    | `claude-gpt-5.6-terra-1m` |
+| Luna          | `claude-gpt-5.6-luna`     |
+| Luna [1M]     | `claude-gpt-5.6-luna-1m`  |
 
-The model picker can also discover the gateway models through `GET /v1/models`.
-Use the ids shown there rather than older `anthropic-gpt-*` aliases.
+The `claude-gpt-*` ids satisfy Claude Code's gateway discovery contract. Claudex maps
+them to the corresponding `gpt-*` Codex models; they remain distinct from Claude's
+built-in Haiku, Sonnet, Opus, and Fable routes.
 
-### 5. Make one small request
+GPT routes advertise the model's 128K maximum output. Claude Code commonly requests
+32K through Anthropic's `max_tokens`, but Codex app-server has no per-turn output-limit
+field, so Claudex does not lower Codex's server-managed output ceiling to that request.
+Native Claude routes continue to pass `max_tokens` through unchanged.
+
+When upgrading from older model ids, remove
+`~/.claude/cache/gateway-models.json` once and restart Claude Code so discovery cannot
+fall back to stale entries.
+
+### 5. Install the Claude Code plugin
+
+The plugin adds session controls without replacing Claude Code's built-in commands:
+
+```text
+/claudex:fast
+/claudex:contextwindow [1m|252k]
+```
+
+Add this repository as a Claude Code marketplace, then install the plugin:
+
+```sh
+claude plugin marketplace add vexxvakan/claudex
+claude plugin install claudex@claudex
+```
+
+During local development, load the checkout directly instead:
+
+```sh
+claude --plugin-dir ./plugin
+```
+
+Fast mode selects Codex's priority service tier, which has increased usage. Context
+selection is scoped to the current Claude Code session. `1m` selects the 1.05M
+profile; `252k` selects the Codex-standard profile and reports its actual limits:
+272K configured, 258.4K effective, and compaction at 244.8K.
+
+Run the same control command twice within five minutes to confirm a change. Fast mode
+changes only the service tier on the existing Codex thread. A context change starts a
+new physical thread with the complete current history. When moving oversized history
+to the standard profile, Claudex first compacts it under the long-context profile,
+then resumes that new thread with the standard limits.
+
+Claude Code's footer continues to show the route selected in `/model`; plugin hooks
+cannot rewrite that picker label. The command confirmation reports the server-side
+context override Claudex will actually use.
+
+Claude Code namespaces installed plugin skills, so the supported commands include the
+`claudex:` prefix. The plugin payload lives in [`plugin/`](plugin/), while
+`.claude-plugin/marketplace.json` is the repository-level catalog Claude Code requires
+for installation.
+
+### 6. Make one small request
 
 After restarting Claude Code, verify the complete path with a tiny prompt:
 
@@ -189,12 +246,11 @@ you can test Codex without first migrating every surrounding piece of your workf
 Claudex has useful defaults. These variables control the bridge process itself; they
 are not required for the Claude Code setup above.
 
-| Variable                   | Purpose                                                                  |
-| -------------------------- | ------------------------------------------------------------------------ |
-| `PORT`                     | Run the bridge on another local port, such as `PORT=8790 bun run dev`    |
-| `CLAUDEX_MODEL`            | Set a server-side gateway model override                                 |
-| `CLAUDEX_REASONING_EFFORT` | Set `low`, `medium`, `high`, or `max` for the gateway                    |
-| `ENABLE_TOOL_SEARCH=true`  | Re-enable Claude Code's client-side tool discovery for a custom endpoint |
+| Variable                   | Purpose                                                               |
+| -------------------------- | --------------------------------------------------------------------- |
+| `PORT`                     | Run the bridge on another local port, such as `PORT=8790 bun run dev` |
+| `CLAUDEX_MODEL`            | Set a server-side gateway model override                              |
+| `CLAUDEX_REASONING_EFFORT` | Set `low`, `medium`, `high`, or `max` for the gateway                 |
 
 If you change `PORT`, change `ANTHROPIC_BASE_URL` to match it. Keep the address on
 `127.0.0.1` unless you have a specific reason to expose the service; the default is
@@ -232,8 +288,9 @@ For a different port, start with `PORT=<port> bun run dev` and point
 ### Tools or discovery behave differently
 
 Claude Code disables some client-side discovery features when it sees a custom
-`ANTHROPIC_BASE_URL`. Start Claudex with `ENABLE_TOOL_SEARCH=true` when you need that
-behavior. Claude Code still owns the actual tool permission and execution flow.
+`ANTHROPIC_BASE_URL`. The recommended settings pattern above sets
+`ENABLE_TOOL_SEARCH=true` on the Claude Code process so eligible tools load on demand.
+Claude Code still owns the actual tool permission and execution flow.
 
 ### Temporary diagnostic override
 
@@ -243,7 +300,7 @@ handy for debugging, but it is intentionally not the normal setup:
 ```sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \
 ANTHROPIC_AUTH_TOKEN=local \
-ANTHROPIC_MODEL=gpt-5.6-luna \
+ANTHROPIC_MODEL=claude-gpt-5.6-luna \
 claude -p 'Reply with exactly CLAUDEX_OK. Do not use tools.'
 ```
 
@@ -271,4 +328,3 @@ bun run build    # compile the distributable and bundle its Codex sidecar
 ```
 
 For the protocol boundary and deeper behavior, see [`docs/architecture.md`](docs/architecture.md).
-For current live Claude Code proof, see [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

@@ -2,6 +2,7 @@ import { parseAnthropicRequest, parseTokenCountRequest } from './anthropic.ts'
 import { isWebSearchEnabled } from './app-server.ts'
 import type { ClaudeClient } from './claude.ts'
 import type { CodexBridge } from './codex.ts'
+import { isSessionId, SessionControlStore } from './control.ts'
 import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
 import { type RuntimeLogger, writeLog } from './runtime/log.ts'
 import { type Result, fail, ok } from './shared/result.ts'
@@ -15,6 +16,7 @@ export interface ServerOptions {
 	readonly hostname?: string
 	readonly authToken?: string
 	readonly logger?: RuntimeLogger
+	readonly sessionControls?: SessionControlStore
 }
 
 interface RequestLogContext {
@@ -188,7 +190,7 @@ export function modelList(): unknown {
 		display_name: model.displayName,
 		id: model.id,
 		max_input_tokens: model.contextWindow,
-		max_tokens: 128_000,
+		max_tokens: model.maxOutputTokens,
 		type: 'model',
 	}))
 	return {
@@ -204,6 +206,7 @@ function handleMessage(
 	options: ServerOptions,
 	codexBridge: Pick<CodexBridge, 'createMessage' | 'webSearchMode'>,
 	claudeClient: ClaudeClient,
+	sessionControls: SessionControlStore,
 ): Promise<Response> {
 	const context = {
 		id: crypto.randomUUID(),
@@ -274,22 +277,42 @@ function handleMessage(
 			model: parsed.value.model,
 			request_id: context.id,
 		})
-		return codexBridge.createMessage(parsed.value).then((upstream) => {
-			if (!upstream.ok) {
-				logError(context, provider, upstream.error.status, upstream.error.message, 1)
-				return errorResponse(upstream.error.message, upstream.error.status)
-			}
-			context.logger('request.proxied', {
-				attempt_count: 1,
-				duration_ms: elapsed(context),
-				model: parsed.value.model,
-				provider,
-				request_id: context.id,
-				status: upstream.value.status,
-				stream: parsed.value.stream ?? false,
+		const sessionId = request.headers.get('x-claude-code-session-id') ?? undefined
+		const controls = sessionControls.settings(sessionId)
+		return codexBridge
+			.createMessage(parsed.value, {
+				...controls,
+				...(isSessionId(sessionId) ? { sessionId } : {}),
 			})
-			return upstream.value
-		})
+			.then((upstream) => {
+				if (!upstream.ok) {
+					logError(context, provider, upstream.error.status, upstream.error.message, 1)
+					return errorResponse(upstream.error.message, upstream.error.status)
+				}
+				context.logger('request.proxied', {
+					attempt_count: 1,
+					duration_ms: elapsed(context),
+					model: parsed.value.model,
+					provider,
+					request_id: context.id,
+					status: upstream.value.status,
+					stream: parsed.value.stream ?? false,
+				})
+				return upstream.value
+			})
+	})
+}
+
+function handleSessionControl(
+	request: Request,
+	sessionControls: SessionControlStore,
+): Promise<Response> {
+	return parseBody(request).then((body) => {
+		if (!body.ok) return errorResponse(body.error.message, body.error.status)
+		const result = sessionControls.apply(body.value)
+		return result.ok
+			? jsonResponse(result.value)
+			: errorResponse(result.error.message, result.error.status)
 	})
 }
 
@@ -365,6 +388,7 @@ function handleRequest(
 	options: ServerOptions,
 	codexBridge: Pick<CodexBridge, 'createMessage' | 'webSearchMode'>,
 	claudeClient: ClaudeClient,
+	sessionControls: SessionControlStore,
 ): Response | Promise<Response> {
 	const url = new URL(request.url)
 	if (request.method === 'GET' && url.pathname === '/health') {
@@ -377,8 +401,9 @@ function handleRequest(
 	const isTokenCount =
 		url.pathname === '/v1/messages/count_tokens' || url.pathname === '/messages/count_tokens'
 	const isModels = url.pathname === '/v1/models'
+	const isSessionControl = url.pathname === '/v1/claudex/session-control'
 	const isUsage = url.pathname === '/v1/claudex/usage'
-	if (!isMessages && !isTokenCount && !isModels && !isUsage) {
+	if (!isMessages && !isTokenCount && !isModels && !isSessionControl && !isUsage) {
 		return errorResponse('Not found', 404)
 	}
 	const token = nonEmpty(options.authToken) ?? 'local'
@@ -391,8 +416,11 @@ function handleRequest(
 	if (isUsage && request.method === 'GET') {
 		return jsonResponse(options.codexBridge.usageSnapshot())
 	}
+	if (isSessionControl && request.method === 'POST') {
+		return handleSessionControl(request, sessionControls)
+	}
 	if (isMessages && request.method === 'POST') {
-		return handleMessage(request, options, codexBridge, claudeClient)
+		return handleMessage(request, options, codexBridge, claudeClient, sessionControls)
 	}
 	if (isTokenCount && request.method === 'POST') {
 		return handleTokenCount(request, options)
@@ -404,10 +432,11 @@ export function createServer(options: ServerOptions): Bun.Server<unknown> {
 	const { claudeClient, codexBridge } = options
 	const port = options.port === undefined ? Number(Bun.env.PORT ?? '8787') : options.port
 	const hostname = options.hostname === undefined ? '127.0.0.1' : options.hostname
+	const sessionControls = options.sessionControls ?? new SessionControlStore()
 	return Bun.serve({
 		fetch: (request, server) => {
 			server.timeout(request, 0)
-			return handleRequest(request, options, codexBridge, claudeClient)
+			return handleRequest(request, options, codexBridge, claudeClient, sessionControls)
 		},
 		hostname,
 		port: Number.isFinite(port) && port > 0 ? port : 8787,

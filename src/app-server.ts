@@ -1,7 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
+import { patchModelCatalog } from './model-catalog.ts'
 import type { RuntimeLogLevel } from './runtime/log.ts'
 import { type Result, fail, ok } from './shared/result.ts'
 import { isRecord } from './shared/value.ts'
@@ -44,12 +47,18 @@ export interface AppServerDiagnostic {
 
 export interface AppServerOptions {
 	readonly executable?: string
+	readonly modelCatalog?: unknown
 	readonly spawn?: (
 		command: readonly string[],
 		environment: Readonly<Record<string, string | undefined>>,
 	) => AppServerProcess
 	readonly onExit?: (code: number) => void
 	readonly onStderr?: (diagnostic: AppServerDiagnostic) => void
+}
+
+interface PreparedModelCatalog {
+	readonly path: string
+	remove(): Promise<void>
 }
 
 export interface AppServerClient {
@@ -230,19 +239,26 @@ class Connection implements AppServerClient {
 	readonly #notifications = new Map<string, Set<NotificationHandler>>()
 	readonly #pending = new Map<JsonRpcId, PendingRequest>()
 	readonly #process: AppServerProcess
+	readonly #removeModelCatalog: () => Promise<void>
 	readonly #requests = new Map<string, RequestHandler>()
 	#closed = false
 	#nextId = 1
 
-	constructor(process: AppServerProcess, options: AppServerOptions) {
+	constructor(
+		process: AppServerProcess,
+		options: AppServerOptions,
+		removeModelCatalog: () => Promise<void>,
+	) {
 		this.#process = process
-		this.exited = process.exited.then((code) => {
+		this.#removeModelCatalog = removeModelCatalog
+		this.exited = process.exited.then(async (code) => {
 			const expected = this.#closed
 			this.#closed = true
 			for (const pending of this.#pending.values()) {
 				pending.reject(new Error('Codex app-server exited'))
 			}
 			this.#pending.clear()
+			await removeModelCatalog()
 			if (!expected) options.onExit?.(code)
 			return code
 		})
@@ -311,6 +327,7 @@ class Connection implements AppServerClient {
 	async close(): Promise<void> {
 		if (this.#closed) return
 		this.#closed = true
+		await this.#removeModelCatalog()
 		this.#process.stdin.end()
 		const code = await Promise.race([
 			this.exited,
@@ -428,12 +445,67 @@ function disabledEntries(value: unknown): Readonly<Record<string, { readonly ena
 	return Object.fromEntries(Object.keys(value).map((name) => [name, { enabled: false }]))
 }
 
+async function loadModelCatalog(executable: string): Promise<Result<unknown>> {
+	try {
+		const process = Bun.spawn({
+			cmd: [executable, 'debug', 'models'],
+			env: { ...Bun.env, LOG_FORMAT: 'json' },
+			stderr: 'pipe',
+			stdin: 'ignore',
+			stdout: 'pipe',
+		})
+		const [code, stdout, stderr] = await Promise.all([
+			process.exited,
+			new Response(process.stdout).text(),
+			new Response(process.stderr).text(),
+		])
+		if (code !== 0) {
+			const diagnostic = redactDiagnostic(stderr)
+			return fail(
+				diagnostic.length === 0
+					? 'Unable to read the Codex model catalog'
+					: `Unable to read the Codex model catalog: ${diagnostic}`,
+				502,
+			)
+		}
+		return ok(JSON.parse(stdout) as unknown)
+	} catch (error) {
+		return fail('Unable to read the Codex model catalog', 502, error)
+	}
+}
+
+async function prepareModelCatalog(
+	executable: string,
+	value: unknown | undefined,
+): Promise<Result<PreparedModelCatalog>> {
+	const loaded = value === undefined ? await loadModelCatalog(executable) : ok(value)
+	if (!loaded.ok) return loaded
+	const patched = patchModelCatalog(loaded.value)
+	if (!patched.ok) return patched
+	let directory: string | undefined
+	try {
+		directory = await mkdtemp(join(tmpdir(), 'claudex-model-catalog-'))
+		const createdDirectory = directory
+		const path = join(createdDirectory, 'models.json')
+		await writeFile(path, JSON.stringify(patched.value), { flag: 'wx', mode: 0o600 })
+		return ok({
+			path,
+			remove: () => rm(createdDirectory, { force: true, recursive: true }),
+		})
+	} catch (error) {
+		if (directory !== undefined) await rm(directory, { force: true, recursive: true })
+		return fail('Unable to prepare the Codex model catalog', 502, error)
+	}
+}
+
 export async function startAppServer(
 	options: AppServerOptions = {},
 ): Promise<Result<AppServerClient>> {
 	const resolved =
 		options.executable === undefined ? resolveCodexExecutable() : ok(options.executable)
 	if (!resolved.ok) return resolved
+	const catalog = await prepareModelCatalog(resolved.value, options.modelCatalog)
+	if (!catalog.ok) return catalog
 	const command = [
 		resolved.value,
 		'app-server',
@@ -442,6 +514,8 @@ export async function startAppServer(
 		'analytics.enabled=false',
 		'-c',
 		'project_doc_max_bytes=0',
+		'-c',
+		`model_catalog_json=${JSON.stringify(catalog.value.path)}`,
 		'--disable',
 		'shell_tool',
 		'--disable',
@@ -459,8 +533,14 @@ export async function startAppServer(
 		'--disable',
 		'multi_agent_v2',
 	]
-	const process = (options.spawn ?? defaultSpawn)(command, { ...Bun.env, LOG_FORMAT: 'json' })
-	const client = new Connection(process, options)
+	let process: AppServerProcess
+	try {
+		process = (options.spawn ?? defaultSpawn)(command, { ...Bun.env, LOG_FORMAT: 'json' })
+	} catch (error) {
+		await catalog.value.remove()
+		return fail('Unable to start Codex app-server', 502, error)
+	}
+	const client = new Connection(process, options, catalog.value.remove)
 	try {
 		await client.request('initialize', {
 			capabilities: { experimentalApi: true },

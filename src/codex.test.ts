@@ -55,7 +55,7 @@ class FakeApp implements AppServerClient {
 }
 
 const baseRequest: Anthropic.MessageCreateParams = {
-	max_tokens: 128,
+	max_tokens: 32_000,
 	messages: [{ content: 'Inspect both files', role: 'user' }],
 	model: 'claude-gpt-5.6-luna',
 	output_config: { format: { schema: { type: 'object' }, type: 'json_schema' } },
@@ -106,8 +106,8 @@ test('starts one persistent app-server thread with client and parallel tools', a
 					remote_plugin: false,
 				}),
 				mcp_servers: { standalone: { enabled: false } },
-				model_auto_compact_token_limit: 200_000,
-				model_context_window: 200_000,
+				model_auto_compact_token_limit: 244_800,
+				model_context_window: 272_000,
 				plugins: { 'example@example': { enabled: false } },
 			}),
 		}),
@@ -122,6 +122,9 @@ test('starts one persistent app-server thread with client and parallel tools', a
 			summary: 'concise',
 		}),
 	)
+	expect(
+		JSON.stringify(app.requests.find((request) => request.method === 'turn/start')?.params),
+	).not.toContain('maxOutputTokens')
 	if (!result.ok) return
 	app.notifications.get('item/agentMessage/delta')?.({
 		delta: 'done',
@@ -135,6 +138,245 @@ test('starts one persistent app-server thread with client and parallel tools', a
 	})
 	const output = await events(result.value)
 	expect(output.some((event) => JSON.stringify(event).includes('"text":"done"'))).toBe(true)
+})
+
+test('uses the selectable 1M route without changing the upstream model', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage({
+		...baseRequest,
+		model: 'claude-gpt-5.6-luna-1m',
+	})
+	expect(result.ok).toBe(true)
+	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				model_auto_compact_token_limit: 945_000,
+				model_context_window: 1_050_000,
+			}),
+			model: 'gpt-5.6-luna',
+		}),
+	)
+})
+
+test('maps session controls to Codex priority and context settings', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const result = await bridge.createMessage(baseRequest, { contextWindow: 'long', fast: true })
+	expect(result.ok).toBe(true)
+	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				model_auto_compact_token_limit: 945_000,
+				model_context_window: 1_050_000,
+			}),
+		}),
+	)
+	expect(app.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ serviceTier: 'priority' }),
+	)
+
+	const standardApp = new FakeApp()
+	const standardBridge = new CodexBridge(standardApp)
+	await standardBridge.createMessage(baseRequest, { fast: false })
+	expect(standardApp.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ serviceTier: null }),
+	)
+})
+
+test('changes fast mode on the existing Codex thread', async () => {
+	const app = new FakeApp()
+	const bridge = new CodexBridge(app)
+	const sessionId = '22b6b315-b375-4ca4-84c5-3f1f34d84c6b'
+	const first = await bridge.createMessage(baseRequest, { fast: false, sessionId })
+	expect(first.ok).toBe(true)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'first response',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+
+	const second = await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				...baseRequest.messages,
+				{ content: 'first response', role: 'assistant' },
+				{ content: 'Continue in fast mode.', role: 'user' },
+			],
+		},
+		{ fast: true, sessionId },
+	)
+	expect(second.ok).toBe(true)
+	expect(app.requests.filter((request) => request.method === 'thread/start')).toHaveLength(1)
+	expect(app.requests.filter((request) => request.method === 'thread/resume')).toHaveLength(1)
+	expect(app.requests.findLast((request) => request.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({ serviceTier: 'priority', threadId: 'thread-1' }),
+	)
+})
+
+test('starts a fully seeded thread when a context switch returns to an older scope', async () => {
+	class SwitchingApp extends FakeApp {
+		#thread = 0
+
+		override request<T>(method: string, params?: unknown): Promise<T> {
+			if (method !== 'thread/start') return super.request(method, params)
+			this.requests.push({ method, params })
+			this.#thread += 1
+			return Promise.resolve({ thread: { id: `thread-${this.#thread}` } } as T)
+		}
+	}
+
+	const app = new SwitchingApp()
+	const bridge = new CodexBridge(app)
+	const complete = async (
+		result: Awaited<ReturnType<CodexBridge['createMessage']>>,
+		threadId: string,
+		text: string,
+	): Promise<void> => {
+		app.notifications.get('item/agentMessage/delta')?.({
+			delta: text,
+			itemId: `item-${threadId}`,
+			threadId,
+			turnId: 'turn-1',
+		})
+		app.notifications.get('turn/completed')?.({
+			threadId,
+			turn: { id: 'turn-1', status: 'completed' },
+		})
+		if (result.ok) await result.value.text()
+		await Bun.sleep(0)
+	}
+
+	const first = await bridge.createMessage(baseRequest, { contextWindow: 'standard' })
+	await complete(first, 'thread-1', 'standard response')
+
+	const longMessages: Anthropic.MessageCreateParams['messages'] = [
+		...baseRequest.messages,
+		{ content: 'standard response', role: 'assistant' },
+		{ content: 'Continue with long context.', role: 'user' },
+	]
+	const second = await bridge.createMessage(
+		{ ...baseRequest, messages: longMessages },
+		{ contextWindow: 'long' },
+	)
+	await complete(second, 'thread-2', 'long response')
+
+	const third = await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				...longMessages,
+				{ content: 'long response', role: 'assistant' },
+				{ content: 'Return to standard context.', role: 'user' },
+			],
+		},
+		{ contextWindow: 'standard' },
+	)
+	expect(third.ok).toBe(true)
+	expect(app.requests.filter((request) => request.method === 'thread/start')).toHaveLength(3)
+	expect(app.requests.at(-3)?.method).toBe('thread/start')
+	expect(app.requests.at(-2)?.method).toBe('thread/inject_items')
+	expect(JSON.stringify(app.requests.at(-2)?.params)).toContain('long response')
+	expect(app.requests.at(-1)?.method).toBe('turn/start')
+})
+
+test('compacts oversized history under 1M before resuming a fresh standard thread', async () => {
+	class CompactionApp extends FakeApp {
+		#thread = 0
+
+		override request<T>(method: string, params?: unknown): Promise<T> {
+			if (method === 'thread/start') {
+				this.requests.push({ method, params })
+				this.#thread += 1
+				return Promise.resolve({ thread: { id: `thread-${this.#thread}` } } as T)
+			}
+			if (method === 'thread/compact/start') {
+				this.requests.push({ method, params })
+				const threadId = (params as { threadId: string }).threadId
+				queueMicrotask(() => {
+					this.notifications.get('turn/completed')?.({
+						threadId,
+						turn: { id: 'compact-turn', status: 'completed' },
+					})
+				})
+				return Promise.resolve({} as T)
+			}
+			return super.request(method, params)
+		}
+	}
+
+	const app = new CompactionApp()
+	const bridge = new CodexBridge(app)
+	const sessionId = '22b6b315-b375-4ca4-84c5-3f1f34d84c6b'
+	const first = await bridge.createMessage(baseRequest, {
+		contextWindow: 'long',
+		sessionId,
+	})
+	expect(first.ok).toBe(true)
+	app.notifications.get('item/agentMessage/delta')?.({
+		delta: 'long response',
+		itemId: 'item-1',
+		threadId: 'thread-1',
+		turnId: 'turn-1',
+	})
+	app.notifications.get('thread/tokenUsage/updated')?.({
+		threadId: 'thread-1',
+		tokenUsage: {
+			last: { cachedInputTokens: 0, inputTokens: 250_000, outputTokens: 100 },
+			total: { cachedInputTokens: 0, inputTokens: 250_000, outputTokens: 100 },
+		},
+		turnId: 'turn-1',
+	})
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	if (first.ok) await first.value.text()
+	await Bun.sleep(0)
+
+	const second = await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				...baseRequest.messages,
+				{ content: 'long response', role: 'assistant' },
+				{ content: 'Return to standard context.', role: 'user' },
+			],
+		},
+		{ contextWindow: 'standard', sessionId },
+	)
+	expect(second.ok).toBe(true)
+	const starts = app.requests.filter((request) => request.method === 'thread/start')
+	expect(starts).toHaveLength(2)
+	expect(starts[1]?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				model_auto_compact_token_limit: 945_000,
+				model_context_window: 1_050_000,
+			}),
+		}),
+	)
+	expect(app.requests.some((request) => request.method === 'thread/compact/start')).toBe(true)
+	expect(app.requests.findLast((request) => request.method === 'thread/resume')?.params).toEqual(
+		expect.objectContaining({
+			config: expect.objectContaining({
+				model_auto_compact_token_limit: 244_800,
+				model_context_window: 272_000,
+			}),
+			threadId: 'thread-2',
+		}),
+	)
+	expect(
+		JSON.stringify(app.requests.findLast((request) => request.method === 'thread/inject_items')),
+	).toContain('long response')
 })
 
 test('preserves agent message boundaries with reasoning and token accounting', async () => {
@@ -354,7 +596,7 @@ test('routes disabled Codex web search through Claude Code discovery instruction
 	expect(JSON.stringify(start?.params)).not.toContain('"name":"claude_tools"')
 })
 
-test('keeps a 1M model identity while resuming parallel tool results', async () => {
+test('normalizes Claude Code 1M suffix while resuming parallel tool results', async () => {
 	const app = new FakeApp()
 	let startTurn!: (value: unknown) => void
 	app.turnStart = new Promise((resolve) => {
@@ -368,7 +610,7 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
 		expect.objectContaining({
 			config: expect.objectContaining({
-				model_auto_compact_token_limit: 1_000_000,
+				model_auto_compact_token_limit: 945_000,
 				model_context_window: 1_050_000,
 			}),
 			model: 'gpt-5.6-luna',
@@ -446,7 +688,7 @@ test('keeps a 1M model identity while resuming parallel tool results', async () 
 		const secondEvents = await events(second.value)
 		expect(secondEvents[0]).toEqual(
 			expect.objectContaining({
-				message: expect.objectContaining({ model: 'claude-gpt-5.6-luna-1m[1m]' }),
+				message: expect.objectContaining({ model: 'claude-gpt-5.6-luna-1m' }),
 			}),
 		)
 	}
@@ -871,8 +1113,8 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 					plugins: false,
 				}),
 				mcp_servers: { standalone: { enabled: false } },
-				model_auto_compact_token_limit: 200_000,
-				model_context_window: 200_000,
+				model_auto_compact_token_limit: 244_800,
+				model_context_window: 272_000,
 				plugins: { 'example@example': { enabled: false } },
 			}),
 		}),

@@ -1,3 +1,6 @@
+import { access } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+
 import { expect, test } from 'bun:test'
 
 import {
@@ -67,6 +70,14 @@ class FakeProcess implements AppServerProcess {
 	async notify(method: string, params: unknown): Promise<void> {
 		await this.#writer.write(new TextEncoder().encode(`${JSON.stringify({ method, params })}\n`))
 	}
+}
+
+const modelCatalog = {
+	models: ['sol', 'terra', 'luna'].map((tier) => ({
+		context_window: 272_000,
+		max_context_window: 272_000,
+		slug: `gpt-5.6-${tier}`,
+	})),
 }
 
 test('resolves the native executable from the pinned Codex package', () => {
@@ -172,11 +183,19 @@ test('initializes experimental app-server and handles a suspended server request
 	const process = new FakeProcess()
 	let spawnArguments: readonly string[] = []
 	let spawnEnvironment: Readonly<Record<string, string | undefined>> = {}
+	let catalogPath = ''
+	let writtenCatalog!: {
+		models: { context_window: number; max_context_window: number }[]
+	}
 	const started = await startAppServer({
 		executable: '/fake/codex',
+		modelCatalog,
 		spawn: (argv, environment) => {
 			spawnArguments = argv
 			spawnEnvironment = environment
+			const catalogConfig = argv.find((argument) => argument.startsWith('model_catalog_json='))
+			catalogPath = JSON.parse(catalogConfig?.slice('model_catalog_json='.length) ?? 'null')
+			writtenCatalog = JSON.parse(readFileSync(catalogPath, 'utf8'))
 			return process
 		},
 	})
@@ -184,6 +203,12 @@ test('initializes experimental app-server and handles a suspended server request
 	if (!started.ok) return
 	expect(spawnEnvironment.LOG_FORMAT).toBe('json')
 	expect(spawnArguments).not.toContain('web_search="disabled"')
+	expect(
+		writtenCatalog.models.every(
+			(model) => model.context_window === 272_000 && model.max_context_window === 1_050_000,
+		),
+	).toBe(true)
+	await access(catalogPath)
 	expect(spawnArguments).toEqual(
 		expect.arrayContaining([
 			'--disable',
@@ -252,11 +277,16 @@ test('initializes experimental app-server and handles a suspended server request
 		id: 61,
 	})
 	await started.value.close()
+	await expect(access(catalogPath)).rejects.toThrow()
 })
 
 test('correlates out-of-order responses and dispatches notifications and unknown methods', async () => {
 	const process = new FakeProcess()
-	const started = await startAppServer({ executable: '/fake/codex', spawn: () => process })
+	const started = await startAppServer({
+		executable: '/fake/codex',
+		modelCatalog,
+		spawn: () => process,
+	})
 	expect(started.ok).toBe(true)
 	if (!started.ok) return
 
@@ -291,6 +321,7 @@ test('rejects pending requests when the app-server process exits', async () => {
 	let unexpectedExit: number | undefined
 	const started = await startAppServer({
 		executable: '/fake/codex',
+		modelCatalog,
 		onExit: (code) => {
 			unexpectedExit = code
 		},

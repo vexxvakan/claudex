@@ -39,7 +39,7 @@ describe('usage cost accounting', () => {
 		).toEqual({
 			estimated_cost_usd: 0.034,
 			long_context_pricing: false,
-			model: 'claude-gpt-5.6-luna-1m[1m]',
+			model: 'claude-gpt-5.6-luna-1m',
 		})
 		expect(
 			usage.record(
@@ -61,7 +61,7 @@ describe('usage cost accounting', () => {
 					cache_read_input_tokens: 80_000,
 					estimated_cost_usd: 0.034,
 					input_tokens: 20_000,
-					model: 'claude-gpt-5.6-luna-1m[1m]',
+					model: 'claude-gpt-5.6-luna-1m',
 					output_tokens: 1_000,
 					total_input_tokens: 100_000,
 					turns: 1,

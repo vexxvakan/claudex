@@ -1,0 +1,14 @@
+{
+	"name": "claudex",
+	"description": "Installable Claude Code controls for the local Claudex gateway.",
+	"owner": {
+		"name": "vexxvakan"
+	},
+	"plugins": [
+		{
+			"name": "claudex",
+			"source": "./plugin",
+			"description": "Claude Code controls for the local Claudex gateway."
+		}
+	]
+}

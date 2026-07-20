@@ -1,0 +1,29 @@
+# Claudex Claude Code Plugin
+
+This plugin adds two session controls:
+
+- `/claudex:fast` toggles the Codex priority service tier.
+- `/claudex:contextwindow [1m|252k]` selects long or standard context.
+
+Each change requires running the same command twice within five minutes. The first
+invocation explains the usage or context consequences; the second confirms it.
+
+`252k` is the command label for the standard profile. Claudex reports the actual
+limits: 272K configured, 258.4K effective, and automatic compaction at 244.8K. If an
+oversized history is moved from 1M to this profile, Claudex creates a new long-capacity
+Codex thread, injects the complete current history, compacts it, then resumes that new
+thread at the standard limit.
+
+The controls are independent and scoped to the current Claude Code session. Fast mode
+changes only `serviceTier` on the existing Codex thread. Context changes create a new
+physical Codex thread and apply to the next independent turn. An active tool
+continuation stays on the settings with which it started.
+
+Claude Code's footer continues to show the route selected in `/model`; plugin hooks
+cannot rewrite that picker label. The Claudex confirmation reports the server-side
+context override actually used for subsequent Codex turns.
+
+The plugin expects Claude Code to have `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_AUTH_TOKEN` configured for a Claudex server bound to loopback. Its hook
+sends only the Claude session identifier, command name, and argument to the
+authenticated local control endpoint.

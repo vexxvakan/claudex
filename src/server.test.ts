@@ -55,7 +55,7 @@ test('summarizes tool routing capabilities without logging tool definitions', ()
 	})
 })
 
-test('advertises current model limits and canonical 1M identities', () => {
+test('advertises standard and selectable 1M model limits', () => {
 	const result = modelList() as {
 		data: {
 			id: string
@@ -69,10 +69,12 @@ test('advertises current model limits and canonical 1M identities', () => {
 	expect(result.data).toHaveLength(6)
 	expect(result.data.every((model) => model.id.startsWith('claude-gpt-'))).toBe(true)
 	expect(result.data.some((model) => model.id.startsWith('anthropic-'))).toBe(false)
+	expect(result.data.some((model) => model.id.endsWith('-1m'))).toBe(true)
+	expect(result.data.some((model) => model.id.includes('[1m]'))).toBe(false)
 	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna')).toEqual(
-		expect.objectContaining({ max_input_tokens: 200_000, max_tokens: 128_000, type: 'model' }),
+		expect.objectContaining({ max_input_tokens: 272_000, max_tokens: 128_000, type: 'model' }),
 	)
-	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna-1m[1m]')).toEqual(
+	expect(result.data.find((model) => model.id === 'claude-gpt-5.6-luna-1m')).toEqual(
 		expect.objectContaining({
 			max_input_tokens: 1_050_000,
 			max_tokens: 128_000,
@@ -156,6 +158,100 @@ test('requires bearer or API-key authentication and returns an Anthropic JSON er
 			}),
 		)
 		expect(bearerAuthorized.status).toBe(200)
+	} finally {
+		await server.stop(true)
+	}
+})
+
+test('applies authenticated plugin controls to the matching Claude Code session', async () => {
+	const sessionId = '22b6b315-b375-4ca4-84c5-3f1f34d84c6b'
+	const turns: unknown[] = []
+	const codexBridge: ServerOptions['codexBridge'] = {
+		createMessage: (_request, controls) => {
+			turns.push(controls)
+			return Promise.resolve({ ok: true, value: Response.json({ ok: true }) })
+		},
+		usageSnapshot: emptyUsage,
+		webSearchMode: 'live',
+	}
+	const server = createServer({
+		authToken: 'gateway-token',
+		claudeClient: unusedClaudeClient,
+		codexBridge,
+		logger: () => undefined,
+		port: testPort(),
+	})
+	const request = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+		fetch(
+			new Request(new URL(path, server.url).href, {
+				body: JSON.stringify(body),
+				headers: {
+					authorization: 'Bearer gateway-token',
+					'content-type': 'application/json',
+					...headers,
+				},
+				method: 'POST',
+			}),
+		)
+	try {
+		const fastWarning = await request('/v1/claudex/session-control', {
+			argument: '',
+			command: 'fast',
+			session_id: sessionId,
+		})
+		expect(fastWarning.status).toBe(200)
+		expect(await fastWarning.json()).toEqual(
+			expect.objectContaining({
+				message: expect.stringContaining('Run /claudex:fast again'),
+				settings: { contextWindow: 'auto', fast: false },
+			}),
+		)
+		const fast = await request('/v1/claudex/session-control', {
+			argument: '',
+			command: 'fast',
+			session_id: sessionId,
+		})
+		expect(fast.status).toBe(200)
+		expect(await fast.json()).toEqual(
+			expect.objectContaining({
+				settings: { contextWindow: 'auto', fast: true },
+			}),
+		)
+		const contextWarning = await request('/v1/claudex/session-control', {
+			argument: '252k',
+			command: 'contextwindow',
+			session_id: sessionId,
+		})
+		expect(contextWarning.status).toBe(200)
+		expect(await contextWarning.json()).toEqual(
+			expect.objectContaining({
+				message: expect.stringContaining('compacts at 244,800'),
+				settings: { contextWindow: 'auto', fast: true },
+			}),
+		)
+		const context = await request('/v1/claudex/session-control', {
+			argument: '252k',
+			command: 'contextwindow',
+			session_id: sessionId,
+		})
+		expect(context.status).toBe(200)
+		expect(await context.json()).toEqual(
+			expect.objectContaining({
+				message: expect.stringContaining('Context set to 252K'),
+				settings: { contextWindow: 'standard', fast: true },
+			}),
+		)
+		const message = await request(
+			'/v1/messages',
+			{
+				max_tokens: 64,
+				messages: [{ content: 'Hello', role: 'user' }],
+				model: 'claude-gpt-5.6-luna',
+			},
+			{ 'x-claude-code-session-id': sessionId },
+		)
+		expect(message.status).toBe(200)
+		expect(turns).toEqual([{ contextWindow: 'standard', fast: true, sessionId }])
 	} finally {
 		await server.stop(true)
 	}

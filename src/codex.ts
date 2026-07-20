@@ -11,10 +11,18 @@ import {
 	toolInstructions,
 } from './dynamic-tools.ts'
 import { LineageRegistry } from './lineage.ts'
-import { gatewayModel, withoutContextSuffix } from './model-catalog.ts'
+import {
+	type ContextWindowMode,
+	gatewayModelForContext,
+	longContextWindow,
+	standardAutoCompactTokenLimit,
+	standardContextWindow,
+	withoutContextSuffix,
+} from './model-catalog.ts'
 import type { RuntimeLogger } from './runtime/log.ts'
 import { type Result, fail, ok } from './shared/result.ts'
 import { isRecord } from './shared/value.ts'
+import { roughInputTokenEstimate } from './token-count.ts'
 import { encodeDiscardedReasoning, translateRequest, type TranslationOptions } from './translate.ts'
 import { UsageAccumulator, type UsageSnapshot, type UsageTokens } from './usage.ts'
 
@@ -23,9 +31,12 @@ interface ThreadTokenUsage {
 	readonly total: UsageTokens
 }
 
+const MAX_SESSION_BINDINGS = 256
+
 interface ThreadRecord {
 	active: ActiveTurn | undefined
 	readonly createdAt: number
+	lastUsage: UsageTokens | undefined
 	lastUsedAt: number
 	readonly messageHashes: string[]
 	readonly scopeHash: string
@@ -52,6 +63,12 @@ export interface CodexBridgeOptions extends TranslationOptions {
 	readonly logger?: RuntimeLogger
 	readonly registry?: LineageRegistry
 	readonly toolTimeoutMs?: number
+}
+
+export interface CodexTurnOptions {
+	readonly contextWindow?: ContextWindowMode
+	readonly fast?: boolean
+	readonly sessionId?: string
 }
 
 function emit(
@@ -294,6 +311,16 @@ function prefixMatches(prefix: readonly string[], full: readonly string[]): bool
 	return prefix.length <= full.length && prefix.every((value, index) => value === full[index])
 }
 
+function continuesFrom(
+	prefixLength: number,
+	messages: Anthropic.MessageCreateParams['messages'],
+): boolean {
+	const suffix = messages.slice(prefixLength)
+	return (
+		suffix[0]?.role === 'user' && suffix.slice(1).every((message) => message.role === 'assistant')
+	)
+}
+
 function lineageContent(value: unknown): unknown {
 	if (typeof value === 'string') return [{ text: value, type: 'text' }]
 	if (!Array.isArray(value)) return value
@@ -500,8 +527,10 @@ function subtractUsage(total: UsageTokens, baseline: UsageTokens): UsageTokens {
 
 export class CodexBridge {
 	readonly #app: AppServerClient
+	readonly #compactions = new Map<string, (result: Result<void>) => void>()
 	readonly #options: CodexBridgeOptions
 	readonly #registry: LineageRegistry
+	readonly #sessions = new Map<string, ThreadRecord>()
 	readonly #threads: ThreadRecord[] = []
 	readonly #turns = new Map<string, ActiveTurn>()
 	readonly #usage = new UsageAccumulator()
@@ -514,6 +543,7 @@ export class CodexBridge {
 			...this.#registry.records.map((record) => ({
 				...record,
 				active: undefined,
+				lastUsage: undefined,
 				messageHashes: [...record.messageHashes],
 				subscribed: false,
 				totalUsage: undefined,
@@ -543,7 +573,10 @@ export class CodexBridge {
 				isRecord(params) && typeof params.threadId === 'string'
 					? this.#threads.find((candidate) => candidate.threadId === params.threadId)
 					: undefined
-			if (record !== undefined && usage !== undefined) record.totalUsage = usage.total
+			if (record !== undefined && usage !== undefined) {
+				record.lastUsage = usage.last
+				record.totalUsage = usage.total
+			}
 			if (active !== undefined && usage !== undefined) {
 				active.usageBaseline ??= subtractUsage(usage.total, usage.last)
 				const turnUsage = subtractUsage(usage.total, active.usageBaseline)
@@ -561,12 +594,16 @@ export class CodexBridge {
 				})
 			}
 		})
-		app.onNotification('turn/completed', (params) => this.#complete(params))
+		app.onNotification('turn/completed', (params) => {
+			this.#complete(params)
+			this.#completeCompaction(params)
+		})
 		app.onNotification('error', (params) => {
 			const active = this.#active(params)
 			if (active !== undefined && isRecord(params) && params.willRetry !== true) {
 				this.#fail(active, turnError(params))
 			}
+			this.#failCompaction(params)
 		})
 		app.onRequest('item/tool/call', (params) => this.#toolCall(params))
 	}
@@ -579,7 +616,10 @@ export class CodexBridge {
 		return this.#usage.snapshot()
 	}
 
-	async createMessage(request: Anthropic.MessageCreateParams): Promise<Result<Response>> {
+	async createMessage(
+		request: Anthropic.MessageCreateParams,
+		turnOptions: CodexTurnOptions = {},
+	): Promise<Result<Response>> {
 		for (const record of this.#threads) {
 			const active = record.active
 			if (active?.bridge.hasResult(request.messages) !== true) continue
@@ -631,9 +671,9 @@ export class CodexBridge {
 			this.#options.modelOverride !== undefined && this.#options.modelOverride.length > 0
 				? this.#options.modelOverride
 				: request.model
-		const modelProfile = gatewayModel(requestedModel)
+		const modelProfile = gatewayModelForContext(requestedModel, turnOptions.contextWindow ?? 'auto')
 		const responseModel = modelProfile?.id ?? withoutContextSuffix(requestedModel)
-		const threadConfig = {
+		const threadConfigFor = (profile: typeof modelProfile) => ({
 			features: {
 				apps: false,
 				code_mode: { enabled: specs.value.length > 0 },
@@ -643,15 +683,16 @@ export class CodexBridge {
 				remote_plugin: false,
 			},
 			mcp_servers: this.#app.threadIsolation.mcpServers,
-			...(modelProfile === undefined
+			...(profile === undefined
 				? {}
 				: {
-						model_auto_compact_token_limit: modelProfile.autoCompactTokenLimit,
-						model_context_window: modelProfile.contextWindow,
+						model_auto_compact_token_limit: profile.autoCompactTokenLimit,
+						model_context_window: profile.contextWindow,
 					}),
 			plugins: this.#app.threadIsolation.plugins,
 			project_doc_max_bytes: 0,
-		}
+		})
+		const threadConfig = threadConfigFor(modelProfile)
 		const model = translated.value.model
 		const turn = turnInput(request.messages)
 		if (!turn.ok) {
@@ -677,9 +718,36 @@ export class CodexBridge {
 				(candidate) =>
 					candidate.scopeHash === scope &&
 					candidate.active === undefined &&
-					prefixMatches(candidate.messageHashes, incomingHashes),
+					prefixMatches(candidate.messageHashes, incomingHashes) &&
+					continuesFrom(candidate.messageHashes.length, request.messages),
 			)
 			.toSorted((left, right) => right.messageHashes.length - left.messageHashes.length)[0]
+		const previousSessionRecord =
+			turnOptions.sessionId === undefined ? undefined : this.#sessions.get(turnOptions.sessionId)
+		const previousUsage =
+			previousSessionRecord !== undefined &&
+			prefixMatches(previousSessionRecord.messageHashes, incomingHashes)
+				? previousSessionRecord.lastUsage
+				: undefined
+		const roughHistoryTokens =
+			turn.value.historyEnd === 0
+				? 0
+				: roughInputTokenEstimate({
+						...request,
+						messages: request.messages.slice(0, turn.value.historyEnd),
+					}).inputTokens
+		const previousContextTokens =
+			previousUsage === undefined ? 0 : previousUsage.inputTokens + previousUsage.outputTokens
+		const needsCompaction =
+			record === undefined &&
+			modelProfile?.contextWindow === standardContextWindow &&
+			Math.max(roughHistoryTokens, previousContextTokens) > standardAutoCompactTokenLimit
+		const stagingProfile = needsCompaction
+			? gatewayModelForContext(requestedModel, 'long')
+			: modelProfile
+		if (needsCompaction && stagingProfile?.contextWindow !== longContextWindow) {
+			return fail('Unable to prepare long-context history compaction', 502)
+		}
 
 		let current = record
 		if (current === undefined) {
@@ -692,7 +760,7 @@ export class CodexBridge {
 						codexWebSearchEnabled: isWebSearchEnabled(this.#app.webSearchMode),
 						deferredToolsAvailable: deferred,
 					})}`,
-					config: threadConfig,
+					config: threadConfigFor(stagingProfile),
 					cwd,
 					dynamicTools: specs.value,
 					environments: [],
@@ -708,6 +776,7 @@ export class CodexBridge {
 			current = {
 				active: undefined,
 				createdAt: now,
+				lastUsage: undefined,
 				lastUsedAt: now,
 				messageHashes: [],
 				scopeHash: scope,
@@ -737,7 +806,30 @@ export class CodexBridge {
 					return fail('Unable to seed Codex thread history', 502, error)
 				}
 			}
+			if (needsCompaction) {
+				const compacted = await this.#compact(current)
+				if (!compacted.ok) {
+					void this.#unsubscribe(current)
+					return compacted
+				}
+				try {
+					await this.#app.request('thread/unsubscribe', { threadId: id })
+					current.subscribed = false
+					await this.#app.request('thread/resume', {
+						approvalPolicy: 'never',
+						config: threadConfig,
+						cwd,
+						excludeTurns: true,
+						sandbox: 'read-only',
+						threadId: id,
+					})
+					current.subscribed = true
+				} catch (error) {
+					return fail('Unable to apply standard context after compaction', 502, error)
+				}
+			}
 			this.#options.logger?.('codex.thread.start', {
+				compacted_history: needsCompaction,
 				disabled_mcp_count: Object.keys(this.#app.threadIsolation.mcpServers).length,
 				disabled_plugin_count: Object.keys(this.#app.threadIsolation.plugins).length,
 				history_item_count: history.length,
@@ -787,6 +879,7 @@ export class CodexBridge {
 				input: turn.value.input,
 				model,
 				outputSchema: request.output_config?.format?.schema,
+				serviceTier: turnOptions.fast === true ? 'priority' : null,
 				summary: 'concise',
 				threadId: current.threadId,
 			})
@@ -796,6 +889,15 @@ export class CodexBridge {
 			}
 			active.turnId = id
 			this.#turns.set(`${current.threadId}:${id}`, active)
+			if (turnOptions.sessionId !== undefined) {
+				this.#sessions.delete(turnOptions.sessionId)
+				this.#sessions.set(turnOptions.sessionId, current)
+				while (this.#sessions.size > MAX_SESSION_BINDINGS) {
+					const oldest = this.#sessions.keys().next().value
+					if (typeof oldest !== 'string') break
+					this.#sessions.delete(oldest)
+				}
+			}
 			return this.#response(active.segment, request.stream === true)
 		} catch (error) {
 			current.active = undefined
@@ -806,6 +908,58 @@ export class CodexBridge {
 			void this.#unsubscribe(current)
 			return fail('Unable to start Codex turn', 502, error)
 		}
+	}
+
+	async #compact(record: ThreadRecord): Promise<Result<void>> {
+		if (record.active !== undefined || this.#compactions.has(record.threadId)) {
+			return fail('Unable to compact an active Codex thread', 409)
+		}
+		let timeout: ReturnType<typeof setTimeout> | undefined
+		let resolve!: (result: Result<void>) => void
+		const completed = new Promise<Result<void>>((complete) => {
+			resolve = complete
+			timeout = setTimeout(
+				() => complete(fail('Codex history compaction timed out', 504)),
+				2 * 60 * 1_000,
+			)
+		})
+		this.#compactions.set(record.threadId, resolve)
+		try {
+			await this.#app.request('thread/compact/start', { threadId: record.threadId })
+			const result = await completed
+			if (result.ok) {
+				this.#options.logger?.('codex.thread.compact', {
+					thread_id: this.#registry.hash(record.threadId).slice(0, 12),
+				})
+			}
+			return result
+		} catch (error) {
+			return fail('Unable to compact Codex thread history', 502, error)
+		} finally {
+			if (timeout !== undefined) clearTimeout(timeout)
+			if (this.#compactions.get(record.threadId) === resolve) {
+				this.#compactions.delete(record.threadId)
+			}
+		}
+	}
+
+	#completeCompaction(params: unknown): void {
+		if (!isRecord(params) || typeof params.threadId !== 'string') return
+		const complete = this.#compactions.get(params.threadId)
+		if (complete === undefined) return
+		const turn = isRecord(params.turn) ? params.turn : undefined
+		complete(
+			turn?.status === 'completed' ? ok(undefined) : fail('Codex history compaction failed', 502),
+		)
+	}
+
+	#failCompaction(params: unknown): void {
+		if (!isRecord(params) || typeof params.threadId !== 'string' || params.willRetry === true) {
+			return
+		}
+		this.#compactions.get(params.threadId)?.(
+			fail(`Codex history compaction failed: ${turnError(params)}`, 502),
+		)
 	}
 
 	#segment(model: string, active: ActiveTurn): Segment {
