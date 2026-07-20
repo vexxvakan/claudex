@@ -1,23 +1,16 @@
-import { startAppServer } from './app-server.ts'
+import { checkClaudeAuth } from './anthropic/credentials.ts'
 import { createClaudeClient } from './claude.ts'
-import { CodexBridge } from './codex.ts'
+import { createAppServerClient } from './codex/app-server/client.ts'
+import { deleteLegacyTitleThreads } from './codex/app-server/maintenance.ts'
+import { createCodexBridge } from './codex/bridge/bridge.ts'
 import { openLineageRegistry } from './lineage.ts'
 import { loadClientConfig } from './runtime/config.ts'
 import { configureLogging, writeLog } from './runtime/log.ts'
 import { createServer } from './server.ts'
-import { nonEmpty } from './shared/value.ts'
+import { startUpstreams } from './startup.ts'
 
-const configuredReasoning = Bun.env.CLAUDEX_REASONING_EFFORT
 configureLogging()
-const reasoningOverride =
-	configuredReasoning === 'low' ||
-	configuredReasoning === 'medium' ||
-	configuredReasoning === 'high' ||
-	configuredReasoning === 'max'
-		? configuredReasoning
-		: undefined
 const port = Number(Bun.env.PORT ?? '8787')
-const modelOverride = nonEmpty(Bun.env.CLAUDEX_MODEL)
 const loaded = await loadClientConfig()
 if (!loaded.ok) {
 	writeLog('config.startup.error', { error: loaded.error.message }, 'error')
@@ -27,35 +20,50 @@ if (!loaded.ok) {
 		writeLog('config.warning', { warning }, 'warning')
 	}
 	let server: Bun.Server<unknown> | undefined
-	const app = await startAppServer({
-		onExit: (code) => {
-			writeLog('codex.process.exit', { code, expected: false }, 'error')
-			server?.stop(true)
-			process.exitCode = 1
+	const upstreams = await startUpstreams({
+		checkClaudeAuth,
+		startAppServer: async () => {
+			const app = await createAppServerClient({
+				onExit: (code) => {
+					writeLog('codex.process.exit', { code, expected: false }, 'error')
+					server?.stop(true)
+					process.exitCode = 1
+				},
+				onStderr: ({ level, message, target }) =>
+					writeLog('codex.process.stderr', { message, target }, level),
+			})
+			if (app.ok) writeLog('codex.process.ready', { authenticated: true })
+			return app
 		},
-		onStderr: ({ level, message, target }) =>
-			writeLog('codex.process.stderr', { message, target }, level),
 	})
-	if (!app.ok) {
-		writeLog('codex.startup.error', { error: app.error.message }, 'error')
+	if (!upstreams.ok) {
+		writeLog(
+			upstreams.boundary === 'codex' ? 'codex.startup.error' : 'claude.auth.error',
+			{ error: upstreams.error.message },
+			'error',
+		)
 		process.exitCode = 1
 	} else {
+		const { appServer: app, claudeAuth } = upstreams.value
+		writeLog('claude.auth.ready', {
+			authenticated: true,
+			source: claudeAuth.source,
+		})
 		const registry = await openLineageRegistry()
 		if (!registry.ok) {
 			writeLog('config.registry.error', { error: registry.error.message }, 'error')
-			await app.value.close()
+			await app.close()
 			process.exitCode = 1
 		} else {
-			writeLog('codex.process.ready', { authenticated: true })
-			const bridge = new CodexBridge(app.value, {
+			const bridge = createCodexBridge(app, {
 				logger: writeLog,
 				registry: registry.value,
-				...(modelOverride === undefined ? {} : { modelOverride }),
-				...(reasoningOverride === undefined ? {} : { reasoningOverride }),
 			})
 			server = createServer({
-				authToken: nonEmpty(Bun.env.ANTHROPIC_AUTH_TOKEN) ?? 'local',
-				claudeClient: createClaudeClient(loaded.value.config.claudeClientId),
+				authToken: 'local',
+				claudeClient: createClaudeClient(loaded.value.config.claudeClientId, {
+					credentialStore: claudeAuth.credentialStore,
+				}),
 				codexBridge: bridge,
 				hostname: '127.0.0.1',
 				logger: writeLog,
@@ -66,7 +74,7 @@ if (!loaded.ok) {
 				if (shuttingDown) return
 				shuttingDown = true
 				server?.stop(true)
-				void app.value.close().finally(() => process.exit(0))
+				void app.close().finally(() => process.exit(0))
 			}
 			process.once('SIGINT', shutdown)
 			process.once('SIGTERM', shutdown)
@@ -74,6 +82,16 @@ if (!loaded.ok) {
 				host: server.hostname ?? '127.0.0.1',
 				port: server.port ?? null,
 			})
+			void deleteLegacyTitleThreads(
+				app,
+				new Set(registry.value.records.map((record) => record.threadId)),
+			)
+				.then(({ deleted, failed }) => {
+					writeLog('codex.thread.cleanup', { deleted, failed }, failed === 0 ? 'info' : 'warning')
+				})
+				.catch(() => {
+					writeLog('codex.thread.cleanup', { deleted: 0, failed: 1 }, 'warning')
+				})
 		}
 	}
 }

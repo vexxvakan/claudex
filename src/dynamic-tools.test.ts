@@ -65,8 +65,9 @@ test('registers client tools plus the structured parallel aggregate', () => {
 		],
 		[
 			{
-				arguments: { calls: [] },
+				arguments: { calls: [] as [] },
 				callId: 'call-invalid',
+				namespace: null,
 				threadId: 'thread-1',
 				tool: PARALLEL_TOOL_NAME,
 				turnId: 'turn-1',
@@ -91,6 +92,7 @@ test('expands one app-server batch into parallel Claude tool uses and aggregates
 				],
 			},
 			callId: 'call-1',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: PARALLEL_TOOL_NAME,
 			turnId: 'turn-1',
@@ -150,6 +152,7 @@ test('routes a client-discovered tool through the stable dispatcher', async () =
 		{
 			arguments: { query: 'web search' },
 			callId: 'call-search',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: 'ToolSearch',
 			turnId: 'turn-1',
@@ -192,6 +195,7 @@ test('routes a client-discovered tool through the stable dispatcher', async () =
 		{
 			arguments: { arguments: { query: 'UTC date' }, name: 'WebSearch' },
 			callId: 'call-web',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: CLIENT_TOOL_NAME,
 			turnId: 'turn-1',
@@ -204,6 +208,7 @@ test('routes a client-discovered tool through the stable dispatcher', async () =
 		{
 			arguments: { arguments: { query: 'UTC date' }, name: 'WebSearch' },
 			callId: 'call-undiscovered',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: CLIENT_TOOL_NAME,
 			turnId: 'turn-1',
@@ -225,6 +230,7 @@ test('does not resume a parallel batch until every result arrives', () => {
 				],
 			},
 			callId: 'call-1',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: PARALLEL_TOOL_NAME,
 			turnId: 'turn-1',
@@ -251,6 +257,7 @@ test('does not resume a parallel batch until every result arrives', () => {
 		{
 			arguments: { pattern: 'src/*.ts' },
 			callId: 'call-2',
+			namespace: null,
 			threadId: 'thread-2',
 			tool: 'Glob',
 			turnId: 'turn-2',
@@ -287,6 +294,7 @@ test('expires unresolved calls with a failed app-server result', async () => {
 		{
 			arguments: { path: 'src', pattern: 'Bun.serve' },
 			callId: 'call-1',
+			namespace: null,
 			threadId: 'thread-1',
 			tool: 'Grep',
 			turnId: 'turn-1',

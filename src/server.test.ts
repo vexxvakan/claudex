@@ -32,8 +32,8 @@ const unusedClaudeClient: ServerOptions['claudeClient'] = {
 
 const unusedCodexBridge: ServerOptions['codexBridge'] = {
 	createMessage: () => Promise.resolve({ ok: true, value: Response.json({}) }),
+	getWebSearchMode: () => 'live',
 	usageSnapshot: emptyUsage,
-	webSearchMode: 'live',
 }
 
 test('summarizes tool routing capabilities without logging tool definitions', () => {
@@ -171,8 +171,8 @@ test('applies authenticated plugin controls to the matching Claude Code session'
 			turns.push(controls)
 			return Promise.resolve({ ok: true, value: Response.json({ ok: true }) })
 		},
+		getWebSearchMode: () => 'live',
 		usageSnapshot: emptyUsage,
-		webSearchMode: 'live',
 	}
 	const server = createServer({
 		authToken: 'gateway-token',

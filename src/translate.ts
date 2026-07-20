@@ -358,4 +358,9 @@ export function translateRequest(
 	})
 }
 
-export { decodeReasoning, encodeDiscardedReasoning, encodeReasoning }
+export {
+	decodeReasoning,
+	encodeDiscardedReasoning,
+	encodeReasoning,
+	messageItems as translateMessage,
+}

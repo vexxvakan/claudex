@@ -1,8 +1,13 @@
 import Anthropic from '@anthropic-ai/sdk'
 
-import { writePrivateJson } from './runtime/private-file.ts'
+import {
+	type ClaudeCredentialStore,
+	type LoadedClaudeCredential,
+	createDefaultCredentialStore,
+	shouldRefreshClaudeCredential,
+} from './anthropic/credentials.ts'
 import { type Result, fail, ok } from './shared/result.ts'
-import { isRecord, nonEmpty } from './shared/value.ts'
+import { isRecord } from './shared/value.ts'
 
 const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
 const DEFAULT_REFRESH_ENDPOINT = 'https://platform.claude.com/v1/oauth/token'
@@ -19,21 +24,12 @@ type ClaudeCredential =
 	| { readonly apiKey: string; readonly authToken?: never }
 	| { readonly authToken: string; readonly apiKey?: never }
 
-interface CredentialFile {
-	readonly claudeAiOauth?: Readonly<Record<string, unknown>>
-	readonly [key: string]: unknown
-}
-
 type LoadedCredential =
-	| { readonly credential: ClaudeCredential; readonly source: 'environment' }
+	| { readonly credential: ClaudeCredential; readonly source: 'injected' }
 	| {
 			readonly credential: ClaudeCredential
-			readonly expiresAt?: number
-			readonly path: string
-			readonly raw: CredentialFile
-			readonly refreshToken?: string
-			readonly refreshTokenExpiresAt?: number
-			readonly source: 'file'
+			readonly source: 'store'
+			readonly stored: LoadedClaudeCredential
 	  }
 
 export type ClaudeFetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -41,18 +37,9 @@ export type ClaudeFetcher = (input: string | URL | Request, init?: RequestInit) 
 export interface ClaudeClientOptions {
 	readonly baseURL?: string
 	readonly credential?: ClaudeCredential
-	readonly credentialsPath?: string
+	readonly credentialStore?: ClaudeCredentialStore
 	readonly fetcher?: ClaudeFetcher
 	readonly refreshEndpoint?: string
-}
-
-function defaultCredentialsPath(): string {
-	const configured = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_AUTH_FILE)
-	if (configured !== undefined) return configured
-	const configDirectory = nonEmpty(Bun.env.CLAUDE_CONFIG_DIR)
-	return configDirectory === undefined
-		? `${nonEmpty(Bun.env.HOME) ?? '/root'}/.claude/.credentials.json`
-		: `${configDirectory}/.credentials.json`
 }
 
 function normalizeBaseURL(configured: string | undefined): string {
@@ -64,61 +51,30 @@ function normalizeBaseURL(configured: string | undefined): string {
 	return withoutMessages.endsWith('/v1') ? withoutMessages.slice(0, -'/v1'.length) : withoutMessages
 }
 
-export function parseOAuthFile(value: unknown): Result<ClaudeCredential> {
-	if (!isRecord(value) || !isRecord(value.claudeAiOauth)) {
-		return fail('Claude subscription credentials are missing', 502)
-	}
-	const accessToken = value.claudeAiOauth.accessToken
-	if (typeof accessToken !== 'string' || accessToken.length === 0) {
-		return fail('Claude subscription access token is missing', 502)
-	}
-	return ok({ authToken: accessToken })
-}
+const loadedFromStore = (stored: LoadedClaudeCredential): LoadedCredential => ({
+	credential: { authToken: stored.accessToken },
+	source: 'store',
+	stored,
+})
 
-function readCredential(
-	path: string,
-	environmentCredential: ClaudeCredential | undefined,
-): Promise<Result<LoadedCredential>> {
-	if (environmentCredential !== undefined) {
-		return Promise.resolve(ok({ credential: environmentCredential, source: 'environment' }))
+const readCredential = (
+	store: Result<ClaudeCredentialStore> | undefined,
+	injectedCredential: ClaudeCredential | undefined,
+): Promise<Result<LoadedCredential>> => {
+	if (injectedCredential !== undefined) {
+		return Promise.resolve(ok({ credential: injectedCredential, source: 'injected' }))
 	}
-	return Bun.file(path)
-		.json()
-		.then((value: unknown): Result<LoadedCredential> => {
-			const credential = parseOAuthFile(value)
-			if (!credential.ok) return credential
-			if (!isRecord(value) || !isRecord(value.claudeAiOauth)) {
-				return fail('Claude subscription credentials are invalid', 502)
-			}
-			const refreshToken = value.claudeAiOauth.refreshToken
-			const expiresAt = value.claudeAiOauth.expiresAt
-			const refreshTokenExpiresAt = value.claudeAiOauth.refreshTokenExpiresAt
-			return ok({
-				credential: credential.value,
-				path,
-				raw: value,
-				...(typeof expiresAt === 'number' ? { expiresAt } : {}),
-				...(typeof refreshToken === 'string' && refreshToken.length > 0 ? { refreshToken } : {}),
-				...(typeof refreshTokenExpiresAt === 'number' ? { refreshTokenExpiresAt } : {}),
-				source: 'file',
-			})
-		})
-		.catch((error: unknown) => fail('Unable to read Claude subscription credentials', 502, error))
+	if (store === undefined) {
+		return Promise.resolve(fail('Claude credential store is unavailable', 502))
+	}
+	if (!store.ok) return Promise.resolve(store)
+	return store.value
+		.read()
+		.then((loaded) => (loaded.ok ? ok(loadedFromStore(loaded.value)) : loaded))
 }
 
 function expiresSoon(credential: LoadedCredential): boolean {
-	return (
-		credential.source === 'file' &&
-		credential.expiresAt !== undefined &&
-		credential.expiresAt <= Date.now() + 60_000
-	)
-}
-
-function persistCredential(path: string, value: CredentialFile): Promise<Result<void>> {
-	return writePrivateJson(path, value, {
-		error: 'Unable to persist refreshed Claude credentials',
-		mode: 0o660,
-	})
+	return credential.source === 'store' && shouldRefreshClaudeCredential(credential.stored)
 }
 
 function refreshCredential(
@@ -127,13 +83,16 @@ function refreshCredential(
 	fetcher: ClaudeFetcher,
 	endpoint: string,
 ): Promise<Result<LoadedCredential>> {
-	if (loaded.source !== 'file' || loaded.refreshToken === undefined) {
+	if (loaded.source !== 'store' || loaded.stored.refreshToken === undefined) {
 		return Promise.resolve(
 			fail('Claude access token is expired and no refresh token is available', 502),
 		)
 	}
-	const currentRefreshToken = loaded.refreshToken
-	if (loaded.refreshTokenExpiresAt !== undefined && loaded.refreshTokenExpiresAt <= Date.now()) {
+	const currentRefreshToken = loaded.stored.refreshToken
+	if (
+		loaded.stored.refreshTokenExpiresAt !== undefined &&
+		loaded.stored.refreshTokenExpiresAt <= Date.now()
+	) {
 		return Promise.resolve(fail('Claude refresh token is expired; re-authenticate', 502))
 	}
 	return fetcher(endpoint, {
@@ -164,32 +123,21 @@ function refreshCredential(
 						: currentRefreshToken
 				const now = Date.now()
 				const expiresAt =
-					typeof value.expires_in === 'number' ? now + value.expires_in * 1000 : loaded.expiresAt
+					typeof value.expires_in === 'number'
+						? now + value.expires_in * 1000
+						: loaded.stored.expiresAt
 				const refreshTokenExpiresAt =
 					typeof value.refresh_token_expires_in === 'number'
 						? now + value.refresh_token_expires_in * 1000
-						: loaded.refreshTokenExpiresAt
-				const nextOAuth = {
-					...loaded.raw.claudeAiOauth,
-					accessToken,
-					refreshToken,
-					...(expiresAt === undefined ? {} : { expiresAt }),
-					...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
-				}
-				const nextRaw: CredentialFile = { ...loaded.raw, claudeAiOauth: nextOAuth }
-				return persistCredential(loaded.path, nextRaw).then((persisted) =>
-					persisted.ok
-						? ok({
-								credential: { authToken: accessToken },
-								path: loaded.path,
-								raw: nextRaw,
-								refreshToken,
-								...(expiresAt === undefined ? {} : { expiresAt }),
-								...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
-								source: 'file',
-							})
-						: persisted,
-				)
+						: loaded.stored.refreshTokenExpiresAt
+				return loaded.stored
+					.update(currentRefreshToken, {
+						accessToken,
+						refreshToken,
+						...(expiresAt === undefined ? {} : { expiresAt }),
+						...(refreshTokenExpiresAt === undefined ? {} : { refreshTokenExpiresAt }),
+					})
+					.then((updated) => (updated.ok ? ok(loadedFromStore(updated.value)) : updated))
 			})
 		})
 		.catch((error: unknown) => fail('Claude token refresh request failed', 502, error))
@@ -230,22 +178,16 @@ export function createClaudeClient(
 	clientId: string,
 	options: ClaudeClientOptions = {},
 ): ClaudeClient {
-	const apiKey = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_API_KEY)
-	const accessToken = nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_ACCESS_TOKEN)
-	const environmentCredential =
-		options.credential ??
-		(apiKey === undefined
-			? accessToken === undefined
-				? undefined
-				: { authToken: accessToken }
-			: { apiKey })
-	const credentialsPath = options.credentialsPath ?? defaultCredentialsPath()
-	const baseURL = normalizeBaseURL(options.baseURL ?? nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_BASE_URL))
+	const injectedCredential = options.credential
+	const credentialStore =
+		injectedCredential === undefined
+			? options.credentialStore === undefined
+				? createDefaultCredentialStore()
+				: ok(options.credentialStore)
+			: undefined
+	const baseURL = normalizeBaseURL(options.baseURL)
 	const fetcher = options.fetcher ?? fetch
-	const refreshEndpoint =
-		options.refreshEndpoint ??
-		nonEmpty(Bun.env.CLAUDEX_ANTHROPIC_REFRESH_TOKEN_URL_OVERRIDE) ??
-		DEFAULT_REFRESH_ENDPOINT
+	const refreshEndpoint = options.refreshEndpoint ?? DEFAULT_REFRESH_ENDPOINT
 	let refreshPromise: Promise<Result<LoadedCredential>> | undefined
 	const refreshOnce = (loaded: LoadedCredential): Promise<Result<LoadedCredential>> => {
 		if (refreshPromise !== undefined) return refreshPromise
@@ -283,7 +225,7 @@ export function createClaudeClient(
 	const authenticatedRequest = (
 		send: (loaded: LoadedCredential) => Promise<Response>,
 	): Promise<Result<Response>> =>
-		readCredential(credentialsPath, environmentCredential).then((loaded) => {
+		readCredential(credentialStore, injectedCredential).then((loaded) => {
 			if (!loaded.ok) return loaded
 			const refreshFirst = expiresSoon(loaded.value)
 			const current = refreshFirst ? refreshOnce(loaded.value) : Promise.resolve(ok(loaded.value))
@@ -292,7 +234,7 @@ export function createClaudeClient(
 				return send(credential.value)
 					.then(ok)
 					.catch((error: unknown) => {
-						if (refreshFirst || errorStatus(error) !== 401 || credential.value.source !== 'file') {
+						if (refreshFirst || errorStatus(error) !== 401 || credential.value.source !== 'store') {
 							return requestFailure(error)
 						}
 						return refreshOnce(credential.value).then((refreshed) => {

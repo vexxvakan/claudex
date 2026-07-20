@@ -89,7 +89,7 @@ export const configureLogging = (options: RuntimeLoggingOptions = {}): void => {
 	if (isConfigured) return
 	logging = {
 		colors: options.colors ?? Bun.env.NO_COLOR === undefined,
-		format: options.format ?? (Bun.env.CLAUDEX_LOG_FORMAT === 'json' ? 'json' : 'pretty'),
+		format: options.format ?? 'pretty',
 	}
 	isConfigured = true
 }

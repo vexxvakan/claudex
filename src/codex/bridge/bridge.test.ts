@@ -1,57 +1,88 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import { expect, test } from 'bun:test'
+import type { JsonValue } from '../../../generated/app-server/serde_json/JsonValue.ts'
 
-import type { AppServerClient } from './app-server.ts'
-import { CodexBridge } from './codex.ts'
-import { dynamicToolSpecs } from './dynamic-tools.ts'
-import { LineageRegistry } from './lineage.ts'
-import type { RuntimeLogger } from './runtime/log.ts'
-import { translateRequest } from './translate.ts'
+import type { AppServerClient } from '../app-server/client.ts'
+import type {
+	ClientRequestInput,
+	Decoder,
+	NotificationFor,
+	ServerRequestFor,
+} from '../app-server/connection.ts'
+import type { AppServerConfigProjection, WebSearchMode } from '../app-server/config.ts'
+import { createCodexBridge, type CodexBridge } from './bridge.ts'
+import { dynamicToolSpecs, toolInstructions } from '../../dynamic-tools.ts'
+import { LineageRegistry } from '../../lineage.ts'
+import type { RuntimeLogger } from '../../runtime/log.ts'
+import { translateRequest } from '../../translate.ts'
 
-class FakeApp implements AppServerClient {
-	readonly exited = new Promise<number>(() => undefined)
-	readonly notifications = new Map<string, (params: unknown) => void>()
-	readonly threadIsolation = {
+interface FakeApp extends AppServerClient {
+	readonly notifications: Map<string, (params: unknown) => void>
+	readonly requests: { method: string; params: unknown }[]
+	readonly threadIsolation: {
+		readonly mcpServers: { readonly standalone: { readonly enabled: false } }
+		readonly plugins: { readonly 'example@example': { readonly enabled: false } }
+	}
+	requestHandler: ((params: unknown) => unknown | Promise<unknown>) | undefined
+	turnStart: Promise<unknown> | undefined
+	webSearchMode: WebSearchMode
+}
+
+type FakeResponse = (message: ClientRequestInput, app: FakeApp) => unknown | Promise<unknown>
+
+const defaultFakeResponse: FakeResponse = (message, app) => {
+	if (message.method === 'thread/start') return { thread: { id: 'thread-1' } }
+	if (message.method === 'turn/start') {
+		return app.turnStart ?? Promise.resolve({ turn: { id: 'turn-1' } })
+	}
+	return {}
+}
+
+const createFakeApp = (response: FakeResponse = defaultFakeResponse): FakeApp => {
+	const notifications = new Map<string, (params: unknown) => void>()
+	const requests: { method: string; params: unknown }[] = []
+	const threadIsolation = {
 		mcpServers: { standalone: { enabled: false as const } },
 		plugins: { 'example@example': { enabled: false as const } },
 	}
-	webSearchMode: AppServerClient['webSearchMode'] = 'live'
-	requestHandler: ((params: unknown) => unknown | Promise<unknown>) | undefined
-	readonly requests: { method: string; params: unknown }[] = []
-	turnStart: Promise<unknown> | undefined
-
-	close(): Promise<void> {
-		return Promise.resolve()
+	const app: FakeApp = {
+		exited: new Promise<number>(() => undefined),
+		notifications,
+		requestHandler: undefined,
+		requests,
+		threadIsolation,
+		turnStart: undefined,
+		webSearchMode: 'live',
+		close: () => Promise.resolve(),
+		notify: () => undefined,
+		getConfig: (): AppServerConfigProjection => ({
+			threadIsolation,
+			webSearchMode: app.webSearchMode,
+		}),
+		refreshConfig: () => Promise.resolve(),
+		onNotification: <M extends Parameters<AppServerClient['onNotification']>[0]>(
+			method: M,
+			handler: (message: NotificationFor<M>) => void,
+		): (() => void) => {
+			notifications.set(method, (params) => handler({ method, params } as NotificationFor<M>))
+			return () => notifications.delete(method)
+		},
+		onRequest: <M extends Parameters<AppServerClient['onRequest']>[0]>(
+			method: M,
+			handler: (message: ServerRequestFor<M>) => JsonValue | Promise<JsonValue>,
+		): (() => void) => {
+			app.requestHandler = (params) => handler({ id: 1, method, params } as ServerRequestFor<M>)
+			return () => {
+				app.requestHandler = undefined
+			}
+		},
+		request: async <T>(message: ClientRequestInput, decode: Decoder<T>): Promise<T> => {
+			const params = 'params' in message ? message.params : undefined
+			requests.push({ method: message.method, params })
+			return decode(await response(message, app))
+		},
 	}
-
-	notify(): void {}
-
-	refreshConfig(): Promise<void> {
-		return Promise.resolve()
-	}
-
-	onNotification(method: string, handler: (params: unknown) => void): () => void {
-		this.notifications.set(method, handler)
-		return () => this.notifications.delete(method)
-	}
-
-	onRequest(_method: string, handler: (params: unknown) => unknown | Promise<unknown>): () => void {
-		this.requestHandler = handler
-		return () => {
-			this.requestHandler = undefined
-		}
-	}
-
-	request<T>(method: string, params?: unknown): Promise<T> {
-		this.requests.push({ method, params })
-		if (method === 'thread/start') {
-			return Promise.resolve({ thread: { id: 'thread-1' } } as T)
-		}
-		if (method === 'turn/start') {
-			return (this.turnStart ?? Promise.resolve({ turn: { id: 'turn-1' } })) as Promise<T>
-		}
-		return Promise.resolve({} as T)
-	}
+	return app
 }
 
 const baseRequest: Anthropic.MessageCreateParams = {
@@ -75,7 +106,30 @@ const baseRequest: Anthropic.MessageCreateParams = {
 	],
 }
 
-async function events(response: Response): Promise<unknown[]> {
+const TITLE_PROMPT = `<session>
+user: explain the cache
+assistant: found the stale entry
+</session>
+
+Write the title in the predominant language of the session — a stray word or code token in another language doesn't change it. Ignore the language of the examples above.`
+
+const numberedThreads = (): FakeResponse => {
+	let thread = 0
+	let turn = 0
+	return (message, app) => {
+		if (message.method === 'thread/start') {
+			thread += 1
+			return { thread: { id: `thread-${thread}` } }
+		}
+		if (message.method === 'turn/start') {
+			turn += 1
+			return { turn: { id: `turn-${turn}` } }
+		}
+		return defaultFakeResponse(message, app)
+	}
+}
+
+const events = async (response: Response): Promise<unknown[]> => {
 	const body = await response.text()
 	return body
 		.split('\n')
@@ -83,9 +137,204 @@ async function events(response: Response): Promise<unknown[]> {
 		.map((line) => JSON.parse(line.slice(6)))
 }
 
+test('uses an ephemeral thread for the exact Claude Code title request', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const result = await bridge.createMessage(
+		{ ...baseRequest, messages: [{ content: TITLE_PROMPT, role: 'user' }] },
+		{ sessionId: 'claude-session-1' },
+	)
+	expect(result.ok).toBe(true)
+	expect(app.requests.find((value) => value.method === 'thread/start')?.params).toEqual(
+		expect.objectContaining({ ephemeral: true }),
+	)
+})
+
+test('moves the current reminder into application context', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				{
+					content: '<system-reminder>date</system-reminder>\n\nVisible',
+					role: 'user',
+				},
+			],
+		},
+		{ sessionId: 'claude-session-1' },
+	)
+	expect(app.requests.find((value) => value.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({
+			additionalContext: {
+				claude_code_system_reminder_0: {
+					kind: 'application',
+					value: '<system-reminder>date</system-reminder>',
+				},
+			},
+			input: [{ text: 'Visible', text_elements: [], type: 'text' }],
+		}),
+	)
+})
+
+test('does not normalize a request without a Claude Code session ID', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	await bridge.createMessage({
+		...baseRequest,
+		messages: [{ content: '<system-reminder>visible</system-reminder>\n\nQuestion', role: 'user' }],
+	})
+	const start = app.requests.find((value) => value.method === 'thread/start')
+	const turn = app.requests.find((value) => value.method === 'turn/start')
+	expect(start?.params).not.toEqual(expect.objectContaining({ ephemeral: true }))
+	expect(turn?.params).not.toEqual(
+		expect.objectContaining({ additionalContext: expect.anything() }),
+	)
+	expect(JSON.stringify(turn?.params)).toContain('<system-reminder>visible</system-reminder>')
+})
+
+test('does not persist or reuse completed title threads', async () => {
+	const registry = LineageRegistry.ephemeral()
+	const app = createFakeApp(numberedThreads())
+	const bridge = createCodexBridge(app, { registry })
+	for (const index of [1, 2]) {
+		// Completion must retire the first ephemeral record before the second request starts.
+		// oxlint-disable-next-line no-await-in-loop
+		const result = await bridge.createMessage(
+			{ ...baseRequest, messages: [{ content: TITLE_PROMPT, role: 'user' }] },
+			{ sessionId: 'claude-session-1' },
+		)
+		expect(result.ok).toBe(true)
+		app.notifications.get('turn/completed')?.({
+			threadId: `thread-${index}`,
+			turn: { id: `turn-${index}`, status: 'completed' },
+		})
+	}
+	expect(app.requests.filter((value) => value.method === 'thread/start')).toHaveLength(2)
+	expect(registry.records).toEqual([])
+})
+
+test('does not let a title thread become a normal reusable record', async () => {
+	const app = createFakeApp(numberedThreads())
+	const bridge = createCodexBridge(app)
+	const title = await bridge.createMessage(
+		{ ...baseRequest, messages: [{ content: TITLE_PROMPT, role: 'user' }] },
+		{ sessionId: 'claude-session-1' },
+	)
+	expect(title.ok).toBe(true)
+	app.notifications.get('turn/completed')?.({
+		threadId: 'thread-1',
+		turn: { id: 'turn-1', status: 'completed' },
+	})
+	const normal = await bridge.createMessage({
+		...baseRequest,
+		messages: [{ content: TITLE_PROMPT, role: 'user' }],
+	})
+	expect(normal.ok).toBe(true)
+	expect(app.requests.filter((value) => value.method === 'thread/start')).toHaveLength(2)
+})
+
+test('seeds historical reminders as developer messages before visible history', async () => {
+	const reminder = '<system-reminder>historical context</system-reminder>'
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [
+				{ content: `${reminder}\n\nEarlier`, role: 'user' },
+				{ content: 'Answer', role: 'assistant' },
+				{ content: 'Continue', role: 'user' },
+			],
+		},
+		{ sessionId: 'claude-session-1' },
+	)
+	const injected = app.requests.find((value) => value.method === 'thread/inject_items')
+	expect(injected?.params).toEqual(
+		expect.objectContaining({
+			items: expect.arrayContaining([
+				expect.objectContaining({ role: 'developer', type: 'message' }),
+			]),
+		}),
+	)
+	const items =
+		injected?.params !== null &&
+		typeof injected?.params === 'object' &&
+		'items' in injected.params &&
+		Array.isArray(injected.params.items)
+			? injected.params.items
+			: []
+	expect(JSON.stringify(items.filter((item) => item.role === 'user'))).not.toContain(reminder)
+	expect(JSON.stringify(items[0])).toContain(reminder)
+})
+
+test('uses only application context for a reminder-only current turn', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	await bridge.createMessage(
+		{
+			...baseRequest,
+			messages: [{ content: '<system-reminder>context only</system-reminder>', role: 'user' }],
+		},
+		{ sessionId: 'claude-session-1' },
+	)
+	expect(app.requests.find((value) => value.method === 'turn/start')?.params).toEqual(
+		expect.objectContaining({
+			additionalContext: expect.anything(),
+			input: [],
+		}),
+	)
+})
+
+test('hashes original reminder bytes rather than normalized visible messages', async () => {
+	const registry = LineageRegistry.ephemeral()
+	const app = createFakeApp(numberedThreads())
+	const bridge = createCodexBridge(app, { registry })
+	for (const [index, reminder] of ['first', 'second'].entries()) {
+		// Sequential completion preserves both independently persisted lineage records.
+		// oxlint-disable-next-line no-await-in-loop
+		const result = await bridge.createMessage(
+			{
+				...baseRequest,
+				messages: [
+					{
+						content: `<system-reminder>${reminder}</system-reminder>\n\nVisible`,
+						role: 'user',
+					},
+				],
+			},
+			{ sessionId: `claude-session-${index}` },
+		)
+		expect(result.ok).toBe(true)
+		app.notifications.get('turn/completed')?.({
+			threadId: `thread-${index + 1}`,
+			turn: { id: `turn-${index + 1}`, status: 'completed' },
+		})
+	}
+	expect(registry.records).toHaveLength(2)
+	expect(registry.records[0]?.messageHashes[0]).not.toBe(registry.records[1]?.messageHashes[0])
+})
+
+test('unsubscribes a cancelled title turn without deleting it', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const result = await bridge.createMessage(
+		{ ...baseRequest, messages: [{ content: TITLE_PROMPT, role: 'user' }] },
+		{ sessionId: 'claude-session-1' },
+	)
+	expect(result.ok).toBe(true)
+	if (!result.ok) return
+	await result.value.body?.getReader().cancel()
+	await Bun.sleep(0)
+	expect(app.requests.some((value) => value.method === 'turn/interrupt')).toBe(true)
+	expect(app.requests.some((value) => value.method === 'thread/unsubscribe')).toBe(true)
+	expect(app.requests.some((value) => value.method === 'thread/delete')).toBe(false)
+})
+
 test('starts one persistent app-server thread with client and parallel tools', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage(baseRequest)
 	expect(result.ok).toBe(true)
 	const start = app.requests.find((request) => request.method === 'thread/start')
@@ -140,9 +389,44 @@ test('starts one persistent app-server thread with client and parallel tools', a
 	expect(output.some((event) => JSON.stringify(event).includes('"text":"done"'))).toBe(true)
 })
 
+test('appends Claudex progress guidance to the complete Claude Code base instructions', async () => {
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
+	const claudeCodeInstructions = 'Claude Code system prompt.\n\nKeep this section unchanged.'
+	const result = await bridge.createMessage({
+		...baseRequest,
+		system: claudeCodeInstructions,
+	})
+	expect(result.ok).toBe(true)
+	const start = app.requests.find((request) => request.method === 'thread/start')
+	expect(start?.params).toEqual(
+		expect.objectContaining({
+			baseInstructions: expect.stringMatching(
+				/^Claude Code system prompt\.\n\nKeep this section unchanged\.\n\n/,
+			),
+		}),
+	)
+	const baseInstructions =
+		start?.params !== null &&
+		typeof start?.params === 'object' &&
+		'baseInstructions' in start.params &&
+		typeof start.params.baseInstructions === 'string'
+			? start.params.baseInstructions
+			: ''
+	expect(baseInstructions).toContain(
+		'You have two channels for staying in conversation with the user:',
+	)
+	expect(baseInstructions).toContain(
+		"If the user's request requires calling tools, start with a message in the `commentary` channel.",
+	)
+	expect(start?.params).not.toEqual(
+		expect.objectContaining({ developerInstructions: expect.anything() }),
+	)
+})
+
 test('uses the selectable 1M route without changing the upstream model', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		model: 'claude-gpt-5.6-luna-1m',
@@ -160,8 +444,8 @@ test('uses the selectable 1M route without changing the upstream model', async (
 })
 
 test('maps session controls to Codex priority and context settings', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage(baseRequest, { contextWindow: 'long', fast: true })
 	expect(result.ok).toBe(true)
 	expect(app.requests.find((request) => request.method === 'thread/start')?.params).toEqual(
@@ -176,8 +460,8 @@ test('maps session controls to Codex priority and context settings', async () =>
 		expect.objectContaining({ serviceTier: 'priority' }),
 	)
 
-	const standardApp = new FakeApp()
-	const standardBridge = new CodexBridge(standardApp)
+	const standardApp = createFakeApp()
+	const standardBridge = createCodexBridge(standardApp)
 	await standardBridge.createMessage(baseRequest, { fast: false })
 	expect(standardApp.requests.find((request) => request.method === 'turn/start')?.params).toEqual(
 		expect.objectContaining({ serviceTier: null }),
@@ -185,8 +469,8 @@ test('maps session controls to Codex priority and context settings', async () =>
 })
 
 test('changes fast mode on the existing Codex thread', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const sessionId = '22b6b315-b375-4ca4-84c5-3f1f34d84c6b'
 	const first = await bridge.createMessage(baseRequest, { fast: false, sessionId })
 	expect(first.ok).toBe(true)
@@ -223,19 +507,13 @@ test('changes fast mode on the existing Codex thread', async () => {
 })
 
 test('starts a fully seeded thread when a context switch returns to an older scope', async () => {
-	class SwitchingApp extends FakeApp {
-		#thread = 0
-
-		override request<T>(method: string, params?: unknown): Promise<T> {
-			if (method !== 'thread/start') return super.request(method, params)
-			this.requests.push({ method, params })
-			this.#thread += 1
-			return Promise.resolve({ thread: { id: `thread-${this.#thread}` } } as T)
-		}
-	}
-
-	const app = new SwitchingApp()
-	const bridge = new CodexBridge(app)
+	let thread = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method !== 'thread/start') return defaultFakeResponse(message, fake)
+		thread += 1
+		return { thread: { id: `thread-${thread}` } }
+	})
+	const bridge = createCodexBridge(app)
 	const complete = async (
 		result: Awaited<ReturnType<CodexBridge['createMessage']>>,
 		threadId: string,
@@ -289,32 +567,25 @@ test('starts a fully seeded thread when a context switch returns to an older sco
 })
 
 test('compacts oversized history under 1M before resuming a fresh standard thread', async () => {
-	class CompactionApp extends FakeApp {
-		#thread = 0
-
-		override request<T>(method: string, params?: unknown): Promise<T> {
-			if (method === 'thread/start') {
-				this.requests.push({ method, params })
-				this.#thread += 1
-				return Promise.resolve({ thread: { id: `thread-${this.#thread}` } } as T)
-			}
-			if (method === 'thread/compact/start') {
-				this.requests.push({ method, params })
-				const threadId = (params as { threadId: string }).threadId
-				queueMicrotask(() => {
-					this.notifications.get('turn/completed')?.({
-						threadId,
-						turn: { id: 'compact-turn', status: 'completed' },
-					})
-				})
-				return Promise.resolve({} as T)
-			}
-			return super.request(method, params)
+	let thread = 0
+	const app = createFakeApp((message, fake) => {
+		if (message.method === 'thread/start') {
+			thread += 1
+			return { thread: { id: `thread-${thread}` } }
 		}
-	}
-
-	const app = new CompactionApp()
-	const bridge = new CodexBridge(app)
+		if (message.method === 'thread/compact/start') {
+			const threadId = message.params.threadId
+			queueMicrotask(() => {
+				fake.notifications.get('turn/completed')?.({
+					threadId,
+					turn: { id: 'compact-turn', status: 'completed' },
+				})
+			})
+			return {}
+		}
+		return defaultFakeResponse(message, fake)
+	})
+	const bridge = createCodexBridge(app)
 	const sessionId = '22b6b315-b375-4ca4-84c5-3f1f34d84c6b'
 	const first = await bridge.createMessage(baseRequest, {
 		contextWindow: 'long',
@@ -380,9 +651,9 @@ test('compacts oversized history under 1M before resuming a fresh standard threa
 })
 
 test('preserves agent message boundaries with reasoning and token accounting', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
-	const bridge = new CodexBridge(app, {
+	const bridge = createCodexBridge(app, {
 		logger: (event, fields) => logs.push({ event, fields }),
 	})
 	const result = await bridge.createMessage(baseRequest)
@@ -475,9 +746,9 @@ test('preserves agent message boundaries with reasoning and token accounting', a
 })
 
 test('reports the latest context while accounting for every completion in a tool loop', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = []
-	const bridge = new CodexBridge(app, {
+	const bridge = createCodexBridge(app, {
 		logger: (event, fields) => logs.push({ event, fields }),
 	})
 	const result = await bridge.createMessage(baseRequest)
@@ -535,8 +806,8 @@ test('reports the latest context while accounting for every completion in a tool
 })
 
 test('registers Anthropic deferred tools in the Codex discovery namespace', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		tools: [
@@ -571,9 +842,9 @@ test('registers Anthropic deferred tools in the Codex discovery namespace', asyn
 })
 
 test('routes disabled Codex web search through Claude Code discovery instructions', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	app.webSearchMode = 'disabled'
-	const bridge = new CodexBridge(app)
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		tools: [
@@ -597,12 +868,12 @@ test('routes disabled Codex web search through Claude Code discovery instruction
 })
 
 test('normalizes Claude Code 1M suffix while resuming parallel tool results', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	let startTurn!: (value: unknown) => void
 	app.turnStart = new Promise((resolve) => {
 		startTurn = resolve
 	})
-	const bridge = new CodexBridge(app)
+	const bridge = createCodexBridge(app)
 	const longContextRequest = { ...baseRequest, model: 'claude-gpt-5.6-luna-1m[1m]' }
 	const creating = bridge.createMessage(longContextRequest)
 	await Bun.sleep(0)
@@ -695,9 +966,9 @@ test('normalizes Claude Code 1M suffix while resuming parallel tool results', as
 })
 
 test('logs a redacted reason when app-server rejects a client tool call', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: Parameters<RuntimeLogger>[] = []
-	const bridge = new CodexBridge(app, { logger: (...entry) => logs.push(entry) })
+	const bridge = createCodexBridge(app, { logger: (...entry) => logs.push(entry) })
 	const result = await bridge.createMessage(baseRequest)
 	expect(result.ok).toBe(true)
 	await Promise.all(
@@ -717,7 +988,11 @@ test('logs a redacted reason when app-server rejects a client tool call', async 
 				tool: 'missing',
 				turnId: 'turn-1',
 			},
-		].map((params) => expect(Promise.resolve(app.requestHandler?.(params))).rejects.toThrow()),
+		].map((params) =>
+			expect(Promise.resolve(app.requestHandler?.(params))).resolves.toEqual(
+				expect.objectContaining({ success: false }),
+			),
+		),
 	)
 	const rejected = logs.filter(([event]) => event === 'codex.tool.reject')
 	expect(rejected.map(([, fields]) => fields.reason)).toEqual([
@@ -741,9 +1016,9 @@ test('logs a redacted reason when app-server rejects a client tool call', async 
 })
 
 test('fails a pending tool call when its Codex turn completes early', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: Parameters<RuntimeLogger>[] = []
-	const bridge = new CodexBridge(app, {
+	const bridge = createCodexBridge(app, {
 		logger: (...entry) => logs.push(entry),
 		toolTimeoutMs: 100,
 	})
@@ -820,9 +1095,9 @@ test('fails a pending tool call when its Codex turn completes early', async () =
 })
 
 test('reports a client tool timeout as an error', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: Parameters<RuntimeLogger>[] = []
-	const bridge = new CodexBridge(app, {
+	const bridge = createCodexBridge(app, {
 		logger: (...entry) => logs.push(entry),
 		toolTimeoutMs: 1,
 	})
@@ -854,8 +1129,8 @@ test('reports a client tool timeout as an error', async () => {
 })
 
 test('returns a non-streaming Anthropic message when streaming is disabled', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const pending = bridge.createMessage({ ...baseRequest, stream: false })
 	await Bun.sleep(0)
 	app.notifications.get('item/agentMessage/delta')?.({
@@ -895,9 +1170,9 @@ test('returns a non-streaming Anthropic message when streaming is disabled', asy
 })
 
 test('keeps the gateway alive and reports the terminal Codex reason', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: Parameters<RuntimeLogger>[] = []
-	const bridge = new CodexBridge(app, {
+	const bridge = createCodexBridge(app, {
 		logger: (...entry) => logs.push(entry),
 	})
 	const result = await bridge.createMessage(baseRequest)
@@ -931,8 +1206,8 @@ test('keeps the gateway alive and reports the terminal Codex reason', async () =
 })
 
 test('returns a failed turn completion reason when streaming is disabled', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const pending = bridge.createMessage({ ...baseRequest, stream: false })
 	await Bun.sleep(0)
 	const message = 'Codex rejected the request'
@@ -946,8 +1221,8 @@ test('returns a failed turn completion reason when streaming is disabled', async
 })
 
 test('preserves Claude Code text prefill after the current user turn', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -962,8 +1237,8 @@ test('preserves Claude Code text prefill after the current user turn', async () 
 })
 
 test('accepts Claude Code system-role instructions after the user turn', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -977,8 +1252,8 @@ test('accepts Claude Code system-role instructions after the user turn', async (
 })
 
 test('continues recovered history when supplied results match the prior tool turn', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -1012,9 +1287,9 @@ test('continues recovered history when supplied results match the prior tool tur
 })
 
 test('rejects an unpaired historical tool result', async () => {
-	const app = new FakeApp()
+	const app = createFakeApp()
 	const logs: Parameters<RuntimeLogger>[] = []
-	const bridge = new CodexBridge(app, { logger: (...entry) => logs.push(entry) })
+	const bridge = createCodexBridge(app, { logger: (...entry) => logs.push(entry) })
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -1041,8 +1316,8 @@ test('rejects an unpaired historical tool result', async () => {
 })
 
 test('rejects a stale result paired with a non-adjacent tool call', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const result = await bridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -1078,8 +1353,8 @@ test('rejects a stale result paired with a non-adjacent tool call', async () => 
 	}
 })
 
-test('resumes a persisted Codex thread instead of reseeding its transcript', async () => {
-	const app = new FakeApp()
+test('does not resume a persisted thread whose scope omits Claudex base instructions', async () => {
+	const app = createFakeApp()
 	const registry = LineageRegistry.ephemeral()
 	const translated = translateRequest(baseRequest)
 	const specs = dynamicToolSpecs(baseRequest.tools)
@@ -1096,9 +1371,40 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 			tools: specs.value,
 			webSearchMode: 'live',
 		}),
+		threadId: 'legacy-thread',
+	})
+	const bridge = createCodexBridge(app, { registry })
+	const result = await bridge.createMessage(baseRequest)
+	expect(result.ok).toBe(true)
+	expect(app.requests.at(0)?.method).toBe('thread/start')
+})
+
+test('resumes a persisted Codex thread instead of reseeding its transcript', async () => {
+	const app = createFakeApp()
+	const registry = LineageRegistry.ephemeral()
+	const translated = translateRequest(baseRequest)
+	const specs = dynamicToolSpecs(baseRequest.tools)
+	expect(translated.ok && specs.ok).toBe(true)
+	if (!translated.ok || !specs.ok) return
+	registry.touch({
+		createdAt: 1,
+		lastUsedAt: Date.now(),
+		messageHashes: [],
+		scopeHash: registry.hash({
+			instructions: `${translated.value.instructions}\n\n${toolInstructions({
+				clientToolSearch: false,
+				codexWebSearchDisabled: false,
+				codexWebSearchEnabled: true,
+				deferredToolsAvailable: false,
+			})}`,
+			model: translated.value.model,
+			responseModel: 'claude-gpt-5.6-luna',
+			tools: specs.value,
+			webSearchMode: 'live',
+		}),
 		threadId: 'thread-1',
 	})
-	const bridge = new CodexBridge(app, { registry })
+	const bridge = createCodexBridge(app, { registry })
 	const result = await bridge.createMessage(baseRequest)
 	expect(result.ok).toBe(true)
 	expect(app.requests.map((request) => request.method)).toEqual(['thread/resume', 'turn/start'])
@@ -1143,8 +1449,8 @@ test('resumes a persisted Codex thread instead of reseeding its transcript', asy
 
 test('matches a returned assistant message after a bridge restart', async () => {
 	const registry = LineageRegistry.ephemeral()
-	const firstApp = new FakeApp()
-	const firstBridge = new CodexBridge(firstApp, { registry })
+	const firstApp = createFakeApp()
+	const firstBridge = createCodexBridge(firstApp, { registry })
 	const first = await firstBridge.createMessage(baseRequest)
 	expect(first.ok).toBe(true)
 	firstApp.notifications.get('item/agentMessage/delta')?.({
@@ -1159,8 +1465,8 @@ test('matches a returned assistant message after a bridge restart', async () => 
 	})
 	if (first.ok) await first.value.text()
 
-	const secondApp = new FakeApp()
-	const secondBridge = new CodexBridge(secondApp, { registry })
+	const secondApp = createFakeApp()
+	const secondBridge = createCodexBridge(secondApp, { registry })
 	const second = await secondBridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -1178,8 +1484,8 @@ test('matches a returned assistant message after a bridge restart', async () => 
 
 test('starts a new thread when replayed assistant history differs from the returned message', async () => {
 	const registry = LineageRegistry.ephemeral()
-	const firstApp = new FakeApp()
-	const firstBridge = new CodexBridge(firstApp, { registry })
+	const firstApp = createFakeApp()
+	const firstBridge = createCodexBridge(firstApp, { registry })
 	const first = await firstBridge.createMessage(baseRequest)
 	expect(first.ok).toBe(true)
 	firstApp.notifications.get('item/agentMessage/delta')?.({
@@ -1194,8 +1500,8 @@ test('starts a new thread when replayed assistant history differs from the retur
 	})
 	if (first.ok) await first.value.text()
 
-	const secondApp = new FakeApp()
-	const secondBridge = new CodexBridge(secondApp, { registry })
+	const secondApp = createFakeApp()
+	const secondBridge = createCodexBridge(secondApp, { registry })
 	const second = await secondBridge.createMessage({
 		...baseRequest,
 		messages: [
@@ -1213,8 +1519,8 @@ test('starts a new thread when replayed assistant history differs from the retur
 })
 
 test('unsubscribes a completed thread and resumes it for the next turn', async () => {
-	const app = new FakeApp()
-	const bridge = new CodexBridge(app)
+	const app = createFakeApp()
+	const bridge = createCodexBridge(app)
 	const first = await bridge.createMessage(baseRequest)
 	expect(first.ok).toBe(true)
 	app.notifications.get('item/agentMessage/delta')?.({

@@ -1,7 +1,7 @@
 import { parseAnthropicRequest, parseTokenCountRequest } from './anthropic.ts'
-import { isWebSearchEnabled } from './app-server.ts'
+import { isWebSearchEnabled } from './codex/app-server/config.ts'
 import type { ClaudeClient } from './claude.ts'
-import type { CodexBridge } from './codex.ts'
+import type { CodexBridge } from './codex/bridge/bridge.ts'
 import { isSessionId, SessionControlStore } from './control.ts'
 import { gatewayModels, withoutContextSuffix } from './model-catalog.ts'
 import { type RuntimeLogger, writeLog } from './runtime/log.ts'
@@ -11,7 +11,7 @@ import { roughInputTokenEstimate } from './token-count.ts'
 
 export interface ServerOptions {
 	readonly claudeClient: ClaudeClient
-	readonly codexBridge: Pick<CodexBridge, 'createMessage' | 'usageSnapshot' | 'webSearchMode'>
+	readonly codexBridge: Pick<CodexBridge, 'createMessage' | 'getWebSearchMode' | 'usageSnapshot'>
 	readonly port?: number
 	readonly hostname?: string
 	readonly authToken?: string
@@ -127,7 +127,7 @@ function isClaudeModel(model: string): boolean {
 
 export function messageProvider(
 	request: { readonly model: string; readonly tools?: readonly unknown[] },
-	webSearchMode: CodexBridge['webSearchMode'],
+	webSearchMode: ReturnType<CodexBridge['getWebSearchMode']>,
 ): MessageProvider {
 	if (isClaudeModel(request.model)) return 'claude'
 	if (
@@ -204,7 +204,7 @@ export function modelList(): unknown {
 function handleMessage(
 	request: Request,
 	options: ServerOptions,
-	codexBridge: Pick<CodexBridge, 'createMessage' | 'webSearchMode'>,
+	codexBridge: Pick<CodexBridge, 'createMessage' | 'getWebSearchMode'>,
 	claudeClient: ClaudeClient,
 	sessionControls: SessionControlStore,
 ): Promise<Response> {
@@ -223,7 +223,7 @@ function handleMessage(
 			logError(context, 'unknown', parsed.error.status, parsed.error.message, 0)
 			return errorResponse(parsed.error.message, parsed.error.status)
 		}
-		const provider = messageProvider(parsed.value, codexBridge.webSearchMode)
+		const provider = messageProvider(parsed.value, codexBridge.getWebSearchMode())
 		context.logger('request.start', {
 			...toolLogFields(parsed.value.tools),
 			max_tokens: parsed.value.max_tokens,
@@ -386,7 +386,7 @@ function logError(
 function handleRequest(
 	request: Request,
 	options: ServerOptions,
-	codexBridge: Pick<CodexBridge, 'createMessage' | 'webSearchMode'>,
+	codexBridge: Pick<CodexBridge, 'createMessage' | 'getWebSearchMode'>,
 	claudeClient: ClaudeClient,
 	sessionControls: SessionControlStore,
 ): Response | Promise<Response> {

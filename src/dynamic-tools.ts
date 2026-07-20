@@ -1,5 +1,9 @@
 import type Anthropic from '@anthropic-ai/sdk'
+import type { DynamicToolCallParams } from '../generated/app-server/v2/DynamicToolCallParams.ts'
+import type { DynamicToolCallResponse } from '../generated/app-server/v2/DynamicToolCallResponse.ts'
+import type { DynamicToolSpec as GeneratedDynamicToolSpec } from '../generated/app-server/v2/DynamicToolSpec.ts'
 
+import { toJsonValue } from './shared/json.ts'
 import { type Result, fail, ok } from './shared/result.ts'
 import { isRecord } from './shared/value.ts'
 
@@ -7,31 +11,10 @@ export const PARALLEL_TOOL_NAME = 'claude_parallel'
 export const CLIENT_TOOL_NAME = 'claude_tool'
 export const CLIENT_TOOL_NAMESPACE = 'claude_tools'
 
-export interface DynamicFunctionToolSpec {
-	readonly description: string
-	readonly deferLoading?: boolean
-	readonly inputSchema: Record<string, unknown>
-	readonly name: string
-	readonly type: 'function'
-}
-
-export interface DynamicToolNamespaceSpec {
-	readonly description: string
-	readonly name: string
-	readonly tools: readonly DynamicFunctionToolSpec[]
-	readonly type: 'namespace'
-}
-
-export type DynamicToolSpec = DynamicFunctionToolSpec | DynamicToolNamespaceSpec
-
-export interface DynamicToolCall {
-	readonly arguments: unknown
-	readonly callId: string
-	readonly namespace?: string | null
-	readonly threadId: string
-	readonly tool: string
-	readonly turnId: string
-}
+export type DynamicFunctionToolSpec = Extract<GeneratedDynamicToolSpec, { type: 'function' }>
+export type DynamicToolNamespaceSpec = Extract<GeneratedDynamicToolSpec, { type: 'namespace' }>
+export type DynamicToolSpec = GeneratedDynamicToolSpec
+export type DynamicToolCall = DynamicToolCallParams
 
 export interface ClaudeToolUse {
 	readonly id: string
@@ -40,13 +23,7 @@ export interface ClaudeToolUse {
 	readonly type: 'tool_use'
 }
 
-export interface DynamicToolOutput {
-	readonly contentItems: readonly (
-		| { readonly text: string; readonly type: 'inputText' }
-		| { readonly imageUrl: string; readonly type: 'inputImage' }
-	)[]
-	readonly success: boolean
-}
+export type DynamicToolOutput = DynamicToolCallResponse
 
 interface PendingBatch {
 	readonly calls: readonly ClaudeToolUse[]
@@ -54,9 +31,9 @@ interface PendingBatch {
 }
 
 const PARALLEL_DESCRIPTION =
-	'Run two or more independent Claude client tools concurrently. Call this once from exec instead of calling the child tools individually.'
+	'Run two or more independent Claude client tools concurrently. Call this once from exec instead of calling the child tools individually. Only include tools that are already loaded in this turn or that ToolSearch returned in this turn; names visible in deferred metadata are not callable. If any child is not loaded, call ToolSearch first and retry.'
 const CLIENT_TOOL_DESCRIPTION =
-	'Call one Claude Code client tool discovered by ToolSearch. Pass the exact discovered tool name and its arguments.'
+	'Call one Claude Code client tool. Pass the exact name and arguments for a tool already loaded in this turn or returned by ToolSearch in this turn. Do not invoke a name merely because it appears in deferred metadata.'
 
 const CLIENT_TOOL_SCHEMA = {
 	additionalProperties: false,
@@ -89,15 +66,25 @@ const PARALLEL_SCHEMA = {
 	type: 'object',
 } as const
 
-export function toolInstructions(options: {
+export const toolInstructions = (options: {
 	readonly clientToolSearch: boolean
 	readonly codexWebSearchDisabled: boolean
 	readonly codexWebSearchEnabled: boolean
 	readonly deferredToolsAvailable: boolean
-}): string {
+}): string => {
 	const instructions = [
+		[
+			'You have two channels for staying in conversation with the user:',
+			'- You share updates in the `commentary` channel.',
+			'- You yield back to the user and end your turn by sending a final message to the `final` channel.',
+		].join('\n'),
+		'As you work, you send messages to the `commentary` channel. These messages are how you collaborate with the user while you work - stating assumptions and providing updates. These messages should be concise and quickly scannable. The objective of these messages is to make your work easy for the user to understand and verify.',
+		"If the user's request requires calling tools, start with a message in the `commentary` channel. The user appreciates consistent, frequent communication during your turn, and should not be left without a commentary update for more than 60 seconds during ongoing work.",
+		'Do NOT put a final response (e.g. a blocking / clarifying question) in the commentary channel that should be asked in the final channel. Messages to users in the commentary channel are only for partial updates, partial results, or non-blocking questions that can provide value to users while the AI assistant continues working. The final answer must always be fully self-contained: users should never need to read earlier commentary updates, since they are collapsed after the final answer is shown to users.',
 		'Claude Code owns and executes all client tools.',
+		'Tool discovery is turn-scoped: a name shown in deferred metadata is not callable until the discovery tool returns it in this turn.',
 		`When two or more client tool calls are independent, use the shipped exec tool to call ${PARALLEL_TOOL_NAME} exactly once with every child call.`,
+		`Before calling ${PARALLEL_TOOL_NAME}, make sure every child is already loaded or was returned by discovery in this turn. If any child is missing, discover it first and retry; ${PARALLEL_TOOL_NAME} never performs discovery.`,
 		'Do not call independent client tools one at a time.',
 		'Call a client tool directly only when there is exactly one call or a later call depends on an earlier result.',
 	]
@@ -124,18 +111,18 @@ export function toolInstructions(options: {
 	return instructions.join('\n')
 }
 
-function isToolSearch(type: string): boolean {
+const isToolSearch = (type: string): boolean => {
 	return type === 'tool_search_tool_bm25' || type === 'tool_search_tool_bm25_20251119'
 }
 
-function isRegexToolSearch(type: string): boolean {
+const isRegexToolSearch = (type: string): boolean => {
 	return type === 'tool_search_tool_regex' || type === 'tool_search_tool_regex_20251119'
 }
 
-export function dynamicToolSpecs(
+export const dynamicToolSpecs = (
 	tools: Anthropic.MessageCreateParams['tools'],
 	options: { readonly webSearchEnabled?: boolean } = {},
-): Result<readonly DynamicToolSpec[]> {
+): Result<DynamicToolSpec[]> => {
 	const eager: DynamicFunctionToolSpec[] = []
 	const deferred: DynamicFunctionToolSpec[] = []
 	let hasClientToolSearch = false
@@ -179,7 +166,7 @@ export function dynamicToolSpecs(
 		if (value.name === 'ToolSearch') hasClientToolSearch = true
 		const spec: DynamicFunctionToolSpec = {
 			description: typeof value.description === 'string' ? value.description : '',
-			inputSchema: value.input_schema,
+			inputSchema: toJsonValue(value.input_schema),
 			name: value.name,
 			type: 'function',
 		}
@@ -193,13 +180,13 @@ export function dynamicToolSpecs(
 	if (eager.length + deferred.length > 0) {
 		specs.push({
 			description: CLIENT_TOOL_DESCRIPTION,
-			inputSchema: CLIENT_TOOL_SCHEMA,
+			inputSchema: toJsonValue(CLIENT_TOOL_SCHEMA),
 			name: CLIENT_TOOL_NAME,
 			type: 'function',
 		})
 		specs.push({
 			description: PARALLEL_DESCRIPTION,
-			inputSchema: PARALLEL_SCHEMA,
+			inputSchema: toJsonValue(PARALLEL_SCHEMA),
 			name: PARALLEL_TOOL_NAME,
 			type: 'function',
 		})
@@ -215,7 +202,7 @@ export function dynamicToolSpecs(
 	return ok(specs)
 }
 
-export function dynamicToolNames(specs: readonly DynamicToolSpec[]): ReadonlySet<string> {
+export const dynamicToolNames = (specs: readonly DynamicToolSpec[]): ReadonlySet<string> => {
 	const names = new Set<string>()
 	for (const spec of specs) {
 		if (spec.type === 'function') {
@@ -229,18 +216,26 @@ export function dynamicToolNames(specs: readonly DynamicToolSpec[]): ReadonlySet
 	return names
 }
 
-export function hasDeferredTools(specs: readonly DynamicToolSpec[]): boolean {
+export const hasDeferredTools = (specs: readonly DynamicToolSpec[]): boolean => {
 	return specs.some((spec) => spec.type === 'namespace' && spec.tools.length > 0)
 }
 
-function reject(reason: string, message: string, status = 502): Result<never> {
+const reject = (reason: string, message: string, status = 502): Result<never> => {
 	return fail(message, status, undefined, reason)
 }
 
-function parseChildren(
+const missingToolMessage = (names: readonly string[], registered: ReadonlySet<string>): string => {
+	const listed = names.map((name) => `"${name}"`).join(', ')
+	const action = registered.has('ToolSearch')
+		? 'Call ToolSearch to discover each missing tool in this turn, then retry.'
+		: 'Load the missing tool in the current turn before retrying.'
+	return `Client tool(s) ${listed} are not loaded in the current turn. ${action}`
+}
+
+const parseChildren = (
 	call: DynamicToolCall,
 	registered: ReadonlySet<string>,
-): Result<readonly Omit<ClaudeToolUse, 'id'>[]> {
+): Result<readonly Omit<ClaudeToolUse, 'id'>[]> => {
 	if (
 		call.namespace !== undefined &&
 		call.namespace !== null &&
@@ -257,7 +252,7 @@ function parseChildren(
 			return reject('invalid_dispatch', 'Codex returned an invalid discovered client tool call')
 		}
 		if (!registered.has(call.arguments.name)) {
-			return reject('unregistered_tool', 'Codex requested an unknown client tool')
+			return reject('unregistered_tool', missingToolMessage([call.arguments.name], registered))
 		}
 		return ok([
 			{
@@ -269,7 +264,7 @@ function parseChildren(
 	}
 	if (call.tool !== PARALLEL_TOOL_NAME) {
 		if (!registered.has(call.tool)) {
-			return reject('unregistered_tool', 'Codex requested an unknown client tool')
+			return reject('unregistered_tool', missingToolMessage([call.tool], registered))
 		}
 		return ok([{ input: call.arguments, name: call.tool, type: 'tool_use' }])
 	}
@@ -283,6 +278,7 @@ function parseChildren(
 		)
 	}
 	const children: Omit<ClaudeToolUse, 'id'>[] = []
+	const missing = new Set<string>()
 	for (const child of call.arguments.calls) {
 		if (
 			!isRecord(child) ||
@@ -294,16 +290,20 @@ function parseChildren(
 			return reject('invalid_dispatch', 'Codex returned an invalid parallel tool child')
 		}
 		if (!registered.has(child.name)) {
-			return reject('unregistered_tool', 'Codex requested an unknown client tool')
+			missing.add(child.name)
+			continue
 		}
 		children.push({ input: child.arguments, name: child.name, type: 'tool_use' })
+	}
+	if (missing.size > 0) {
+		return reject('unregistered_tool', missingToolMessage([...missing], registered))
 	}
 	return ok(children)
 }
 
-function resultBlocks(
+const resultBlocks = (
 	messages: Anthropic.MessageCreateParams['messages'],
-): Map<string, Anthropic.ToolResultBlockParam> {
+): Map<string, Anthropic.ToolResultBlockParam> => {
 	const results = new Map<string, Anthropic.ToolResultBlockParam>()
 	for (const message of messages) {
 		if (message.role !== 'user' || !Array.isArray(message.content)) continue
@@ -314,10 +314,10 @@ function resultBlocks(
 	return results
 }
 
-function appendContent(
+const appendContent = (
 	items: DynamicToolOutput['contentItems'][number][],
 	content: Anthropic.ToolResultBlockParam['content'],
-): void {
+): void => {
 	if (typeof content === 'string') {
 		if (content.length > 0) items.push({ text: content, type: 'inputText' })
 		return
